@@ -82,6 +82,26 @@ def parse_spayd(payload: str) -> ExtractedInvoice | None:
     return inv
 
 
+def _sid_vat(data: dict[str, str], issued) -> list:
+    """Rozpis DPH z QR Faktury: ``TB0/T0`` základní sazba, ``TB1/T1`` první
+    snížená, ``TB2/T2`` druhá snížená (v0.14.0). Sazby podle data vystavení:
+    od 2024 jen 21 a 12 %, dřív 21, 15 a 10 %."""
+    from decimal import Decimal
+
+    from .types import VatLine
+
+    new_rates = issued is None or issued >= date(2024, 1, 1)
+    rates = {"0": Decimal(21), "1": Decimal(12) if new_rates else Decimal(15),
+             "2": None if new_rates else Decimal(10)}
+    lines = []
+    for key, rate in rates.items():
+        base = V.normalize_amount(data.get(f"TB{key}"))
+        vat = V.normalize_amount(data.get(f"T{key}"))
+        if base is not None and vat is not None:
+            lines.append(VatLine(rate, base, vat, SOURCE_QR))
+    return lines
+
+
 def _decoded(data: dict[str, str]) -> dict[str, str]:
     """Hodnoty smí být URL-kódované (UTF-8): jméno příjemce od živnostníka
     přišlo jako „Ji%C5%99%C3%AD …" a tak se i uložilo. `unquote` nechává neplatné sekvence („sleva 10%") být."""
@@ -129,6 +149,8 @@ def _build(data: dict[str, str]) -> ExtractedInvoice:
     if taxable:
         inv.taxable_date = Field(taxable, 0.9, SOURCE_QR,
                                  data.get("DUZP") or data.get("DPPD"))
+
+    inv.vat_breakdown = _sid_vat(data, issued)
 
     number = data.get("ID")
     if number:

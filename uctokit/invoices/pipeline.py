@@ -285,6 +285,8 @@ def _apply_qr(result: ExtractionResult, qr: ExtractedInvoice) -> ExtractionResul
             )
         setattr(inv, name, Field(qf.value, qf.confidence, SOURCE_QR, qf.raw))
         contributed = True
+    if qr.vat_breakdown and not inv.vat_breakdown:
+        inv.vat_breakdown = list(qr.vat_breakdown)
     if not contributed:
         return result
     # QR se povedl přečíst – zahoď matoucí „nepodařilo přečíst" hlášky.
@@ -502,6 +504,10 @@ def _apply_structured(result: ExtractionResult, embedded: ExtractedInvoice,
         inv.payment_in_cash = True
     if embedded.amount_due is not None:
         inv.amount_due = embedded.amount_due
+    if embedded.vat_breakdown:
+        inv.vat_breakdown = list(embedded.vat_breakdown)
+    if embedded.lines_total is not None:
+        inv.lines_total = embedded.lines_total
     base = result.method
     result.method = kind if not base else f"{kind}+{base}"
     result.overall_confidence = overall_confidence(inv)
@@ -560,12 +566,40 @@ def _finish(result: ExtractionResult, ctx) -> ExtractionResult:
         if recon["known"]:
             result.notes["known_fields"] = recon["known"]
 
+    warnings += _check_vat(result)
+
     result.notes["guards_applied"] = bool(own) or config.ask_missing_account
     result.notes["guard_warnings"] = guard_warnings
     result.notes["cleared"] = sorted(before - {n for n, f in inv.items() if f.is_present})
     result.warnings = warnings
     result.overall_confidence = overall_confidence(inv)
     return result
+
+
+def _check_vat(result: ExtractionResult) -> list[str]:
+    """Rozpis DPH a jeho kontrola (v0.14.0) → ``notes["vat_check"]`` + varování.
+
+    Rozpis ze strojového zdroje (ISDOC, Factur-X, QR Faktura), jinak
+    z rekapitulace v textu. Varování, ne zákaz: o schválení rozhoduje člověk.
+    """
+    from .totals import breakdown_from_text, check_vat
+
+    inv = result.invoice
+    if not inv.vat_breakdown and result.raw_text:
+        inv.vat_breakdown = breakdown_from_text(result.raw_text)
+    if not inv.vat_breakdown:
+        return []
+    total = inv.total_amount.value if inv.total_amount.is_present else None
+    deposit = inv.amount_due is not None and total is not None and inv.amount_due != total
+    issues = check_vat(inv.vat_breakdown, total, lines_total=inv.lines_total, deposit=deposit)
+    result.notes["vat_check"] = {
+        "breakdown": [[None if l.rate is None else str(l.rate), str(l.base), str(l.vat), l.source]
+                      for l in inv.vat_breakdown],
+        "lines_total": None if inv.lines_total is None else str(inv.lines_total),
+        "deposit": deposit,
+        "issues": [i.message for i in issues],
+    }
+    return [i.message for i in issues]
 
 
 # --- Slučování LLM + heuristik ----------------------------------------------

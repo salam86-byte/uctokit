@@ -83,10 +83,9 @@ def rescore(inv: ExtractedInvoice, raw_text: str | None) -> list[str]:
                 if status == "ok":
                     f.confidence = _clamp(f.confidence + 0.1)
                 elif status == "rozpor":
+                    # Hlášku „DPH nesedí o X Kč" dává jednou pipeline
+                    # (`_check_vat`), tady se jen sníží jistota.
                     f.confidence = _clamp(f.confidence - 0.25)
-                    warnings.append(
-                        f"Částka {amount} nesedí na rekapitulaci DPH na dokladu "
-                        f"(základ + DPH = {podle_rekapitulace}) – zkontrolujte.")
 
         elif name == "variable_symbol":
             in_text = V.token_in_text(str(f.value), raw_text)

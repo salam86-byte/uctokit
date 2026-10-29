@@ -52,6 +52,12 @@ dokladu z tohoto běhu – přeměřit.
 | vše | 0 → 60<sup>19✗</sup> | 64<sup>1✗</sup> → 90 | 23 → 96 | 70 → 94 | 38<sup>1✗</sup> → 46<sup>1✗</sup> | 27 → 72<sup>6✗</sup> | 5<sup>51✗</sup> → 89<sup>5✗</sup> | 62<sup>2✗</sup> → 89<sup>4✗</sup> | 49 → 56 | 48<sup>1✗</sup> → 72 | 39<sup>56✗</sup> → 76<sup>35✗</sup> |
 
 
+## v0.14.0
+
+Přidává rozpis DPH po sazbách a kontrolu součtů (`totals.check_vat`, `VatLine`);
+přesnost polí se nemění (kontrola jen varuje a u nesedící částky snižuje jistotu,
+což dělala už v0.13.0).
+
 ## Co se převzalo z HUBu (a odkud)
 
 | v uctokitu | z HUBu / stavisu |
@@ -94,4 +100,4 @@ heuristiky (částka, IČO ve slitých sloupcích, název), kontrola rekapitulac
 (nové varování), poznání paragonu (`payment_in_cash`) a ISDOC/Factur-X v PDF
 (metoda `isdoc+…`). Testy HUBu proti v0.13.0: viz výsledek níže.
 
-HUB `apps.invoices` proti v0.13.0: **2316 testů OK** (běh před posledním zpřísněním heuristik). hcbruntal `accounting payments` nad SQLite: 1246/1247 OK, jediný pád (`test_search_by_supplier_number_and_vs`) padá stejně i s v0.12.0 – se změnou nesouvisí.
+HUB `apps.invoices` proti v0.13.0 i v0.14.0 (včetně posledního zpřísnění heuristik): **2316 testů OK**. hcbruntal `accounting payments` nad SQLite: 1246/1247 OK, jediný pád (`test_search_by_supplier_number_and_vs`) padá stejně i s v0.12.0 – se změnou nesouvisí.

@@ -9,6 +9,7 @@ příloha přehlížela a doklad šel přes text a AI jako každé jiné PDF.
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from decimal import Decimal
 
 from . import validators as V
 from .isdoc import ISDOC_CONFIDENCE, parse_isdoc
@@ -106,12 +107,27 @@ def parse_cii(content: bytes) -> ExtractedInvoice | None:
                 inv.payment_in_cash = True
         inv.due_date = _f(_cii_date(_text(
             settlement, "SpecifiedTradePaymentTerms", "DueDateDateTime", "DateTimeString")))
+        from .types import VatLine
+
+        for tax in settlement:
+            if _local(tax.tag) != "ApplicableTradeTax":
+                continue
+            base = V.normalize_amount(_text(tax, "BasisAmount"))
+            vat = V.normalize_amount(_text(tax, "CalculatedAmount"))
+            rate_text = _text(tax, "RateApplicablePercent")
+            try:
+                rate = Decimal(rate_text) if rate_text else None
+            except Exception:
+                rate = None
+            if base is not None and vat is not None:
+                inv.vat_breakdown.append(VatLine(rate, base, vat, SOURCE_FACTURX))
         summation = _find(settlement, "SpecifiedTradeSettlementHeaderMonetarySummation")
         if summation is not None:
             grand = V.normalize_amount(_text(summation, "GrandTotalAmount"))
             due = V.normalize_amount(_text(summation, "DuePayableAmount"))
             total = grand if grand is not None else due
             inv.total_amount = _f(total)
+            inv.lines_total = V.normalize_amount(_text(summation, "LineTotalAmount"))
             if grand is not None and due is not None and due != grand:
                 inv.amount_due = due
     if not any(f.is_present for _, f in inv.items()):

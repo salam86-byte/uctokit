@@ -68,8 +68,7 @@ class HeuristicsTotalTests(unittest.TestCase):
         good = ExtractedInvoice(total_amount=Field(Decimal("11009.19"), 0.5, "llm"))
         bad = ExtractedInvoice(total_amount=Field(Decimal("8590.40"), 0.5, "llm"))
         self.assertEqual(rescore(good, DVE_SAZBY), [])
-        warnings = rescore(bad, DVE_SAZBY)
-        self.assertTrue(any("rekapitulaci DPH" in w for w in warnings))
+        rescore(bad, DVE_SAZBY)  # hlášku „DPH nesedí" dává pipeline, tady jen jistota
         self.assertGreater(good.total_amount.confidence, bad.total_amount.confidence)
 
     def test_merge_prefers_total_that_fits_vat_breakdown(self):

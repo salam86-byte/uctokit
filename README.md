@@ -16,7 +16,7 @@ v libovolné aplikaci.
   zveřejněné bankovní účty) a VIES (platnost DIČ v EU + komu patří, tedy
   jediné ověření zahraničního dodavatele, který IČO nemá).
 
-## Vytěžování skenů a fotek (v0.13.0)
+## Vytěžování skenů a fotek (v0.13.0, v0.14.0)
 
 Logika, kterou si dřív každá aplikace držela sama (HUB `extraction.py`/`risk.py`,
 stavis `doklady/ochrany.py`), je v jádru:
@@ -29,6 +29,10 @@ stavis `doklady/ochrany.py`), je v jádru:
 - Vision vidí **první stránky i poslední**, po selhání se zkusí znovu.
 - **ISDOC / Factur-X přiložený v PDF** má přednost (`einvoice.py`).
 - **Rekapitulace DPH** ověřuje částku: základ + DPH = celkem (`totals.py`).
+- **Rozpis DPH po sazbách** (v0.14.0): `ExtractedInvoice.vat_breakdown` z ISDOC, Factur-X,
+  QR Faktury (`TB0/T0`…) nebo z textu, `lines_total` z řádků; `totals.check_vat()` hlídá
+  základ × sazba = DPH, základ + DPH = celkem a součet řádků (s tolerancí zaokrouhlení,
+  u zálohy bez součtu). Výsledek v `result.notes["vat_check"]` a varování „DPH nesedí o X Kč“.
 - Volitelně (`ExtractionConfig`): `own_identity` – dodavatel vyšlý jako „my", naše
   DIČ/účty pryč; `known_suppliers` – paměť dodavatelů, pozná dodavatele i podle účtu;
   `ask_missing_account` – dvojí dotaz na účet, bere se jen shoda (`guards.py`, `memory.py`).

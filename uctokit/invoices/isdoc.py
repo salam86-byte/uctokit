@@ -169,7 +169,48 @@ def parse_isdoc(content: bytes) -> ExtractedInvoice | None:
                             raw=first("TaxPointDate")),
         due_date=_field(V.normalize_date(first("PaymentDueDate")), raw=first("PaymentDueDate")),
     )
+    inv.vat_breakdown, inv.lines_total = vat_breakdown(root)
     # Platba v hotovosti: ISDOC PaymentMeansCode 10 (UN/CEFACT 4461 = „in cash").
     # Takový doklad nemá bankovní účet, VS ani splatnost – schválně, ne chybou.
     inv.payment_in_cash = (first("PaymentMeansCode") or "").strip() == "10"
     return inv
+
+
+def vat_breakdown(root) -> tuple[list, Decimal | None]:
+    """Rozpis DPH (``TaxTotal/TaxSubTotal``) a součet řádků bez DPH (v0.14.0).
+
+    Přesně tak, jak je v XML — nic se nedopočítává, ať kontrola porovnává
+    to, co dodavatel opravdu poslal.
+    """
+    from .types import VatLine
+
+    def child(el, name):
+        return next((c for c in el if _localname(c.tag) == name), None)
+
+    lines = []
+    for el in root.iter():
+        if _localname(el.tag) != "TaxSubTotal":
+            continue
+        base_el, vat_el = child(el, "TaxableAmount"), child(el, "TaxAmount")
+        base = V.normalize_amount(base_el.text) if base_el is not None and base_el.text else None
+        vat = V.normalize_amount(vat_el.text) if vat_el is not None and vat_el.text else None
+        rate = None
+        category = child(el, "TaxCategory")
+        if category is not None:
+            percent = child(category, "Percent")
+            if percent is not None and (percent.text or "").strip():
+                try:
+                    rate = Decimal(percent.text.strip())
+                except Exception:
+                    rate = None
+        if base is not None and vat is not None and (base or vat):
+            lines.append(VatLine(rate, base, vat, SOURCE_ISDOC))
+    line_amounts = []
+    for el in root.iter():
+        if _localname(el.tag) == "InvoiceLine":
+            amount_el = child(el, "LineExtensionAmount")
+            amount = V.normalize_amount(amount_el.text) if amount_el is not None and amount_el.text else None
+            if amount is not None:
+                line_amounts.append(amount)
+    lines_total = sum(line_amounts, Decimal("0")) if line_amounts else None
+    return lines, lines_total

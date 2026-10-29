@@ -87,6 +87,21 @@ class SourceDocument:
 
 # --- Výstup ------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class VatLine:
+    """Jeden řádek rozpisu DPH: sazba (%), základ a daň (v0.14.0).
+
+    ``rate`` může být ``None``, když doklad sazbu neuvádí (QR bez data).
+    ``source`` říká, odkud řádek je (isdoc / facturx / qr / text) —
+    strojový rozpis je přesný, z textu jen to, co na sebe sedí.
+    """
+
+    rate: Decimal | None
+    base: Decimal
+    vat: Decimal
+    source: str = ""
+
+
 # Normalizovaná hodnota pole může být řetězec, částka nebo datum (nebo nic).
 FieldValue = str | Decimal | date | None
 
@@ -150,6 +165,12 @@ class ExtractedInvoice:
     # jen tam, kde to doklad ŘÍKÁ — celková cena, zaplacená záloha a „k úhradě"
     # na sebe sedí (viz ``heuristics.prepaid_total``).
     amount_due: Decimal | None = None
+
+    # Rozpis DPH po sazbách (metadata, v0.14.0) — jen z dokladu, nikdy
+    # dopočtený. Prázdný = doklad rozpis nenese nebo se nedal přečíst.
+    vat_breakdown: list = field(default_factory=list)
+    # Součet řádků bez DPH, když je doklad nese strojově (ISDOC). ``None`` = neznámo.
+    lines_total: Decimal | None = None
 
     @property
     def fully_paid(self) -> bool:

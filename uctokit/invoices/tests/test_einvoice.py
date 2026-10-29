@@ -44,6 +44,9 @@ CII = b"""<?xml version="1.0" encoding="UTF-8"?>
   <ram:ApplicableHeaderTradeSettlement>
    <ram:PaymentReference>77</ram:PaymentReference>
    <ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>
+   <ram:ApplicableTradeTax><ram:CalculatedAmount>19.00</ram:CalculatedAmount>
+    <ram:BasisAmount>100.00</ram:BasisAmount><ram:RateApplicablePercent>19</ram:RateApplicablePercent>
+   </ram:ApplicableTradeTax>
    <ram:SpecifiedTradeSettlementPaymentMeans><ram:TypeCode>58</ram:TypeCode>
     <ram:PayeePartyCreditorFinancialAccount><ram:IBANID>DE89370400440532013000</ram:IBANID>
     </ram:PayeePartyCreditorFinancialAccount></ram:SpecifiedTradeSettlementPaymentMeans>
@@ -51,6 +54,7 @@ CII = b"""<?xml version="1.0" encoding="UTF-8"?>
     <udt:DateTimeString format="102">20260505</udt:DateTimeString></ram:DueDateDateTime>
    </ram:SpecifiedTradePaymentTerms>
    <ram:SpecifiedTradeSettlementHeaderMonetarySummation>
+    <ram:LineTotalAmount>100.00</ram:LineTotalAmount>
     <ram:GrandTotalAmount>119.00</ram:GrandTotalAmount>
     <ram:DuePayableAmount>119.00</ram:DuePayableAmount>
    </ram:SpecifiedTradeSettlementHeaderMonetarySummation>
@@ -84,6 +88,9 @@ class ParseCiiTests(unittest.TestCase):
         self.assertEqual(inv.issue_date.value, date(2026, 4, 5))
         self.assertEqual(inv.taxable_date.value, date(2026, 3, 31))
         self.assertEqual(inv.due_date.value, date(2026, 5, 5))
+        self.assertEqual([(l.rate, l.base, l.vat) for l in inv.vat_breakdown],
+                         [(Decimal(19), Decimal("100.00"), Decimal("19.00"))])
+        self.assertEqual(inv.lines_total, Decimal("100.00"))
 
     def test_not_cii(self):
         self.assertIsNone(parse_cii(b"<Invoice/>"))

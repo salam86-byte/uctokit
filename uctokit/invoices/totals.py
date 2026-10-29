@@ -14,6 +14,7 @@ v textu také stojí (řádek rekapitulace), a u dvou sazeb jejich součet.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 
 # Sazby DPH, které se na tuzemských dokladech vyskytují (i historické 15/10).
@@ -45,15 +46,11 @@ def _vat(base: Decimal, rate: Decimal) -> Decimal:
     return (base * rate / 100).quantize(_CENT, rounding=ROUND_HALF_UP)
 
 
-def consistent_totals(text: str) -> set[Decimal]:
-    """Částky s DPH, které na dokladu sedí s rekapitulací (základ + daň).
-
-    Bere se jen součet, který v textu opravdu STOJÍ — jinak by kdejaká
-    dvojice čísel „vytvořila" celkovou částku, která na dokladu není.
-    """
+def _breakdowns(text: str) -> dict[Decimal, list[tuple]]:
+    """{celkem: [(sazba, základ, daň), …]} pro součty, které v textu stojí."""
     amounts = amounts_in_text(text)
     if len(amounts) < 3:
-        return set()
+        return {}
     pairs = []  # (sazba, základ, daň)
     for base in amounts:
         for rate in VAT_RATES:
@@ -66,10 +63,11 @@ def consistent_totals(text: str) -> set[Decimal]:
                 if candidate in amounts:
                     pairs.append((rate, base, candidate))
                     break
-    out = set()
-    for _rate, base, vat in pairs:
-        if base + vat in amounts:
-            out.add(base + vat)
+    out: dict[Decimal, list[tuple]] = {}
+    for pair in pairs:
+        total = pair[1] + pair[2]
+        if total in amounts:
+            out.setdefault(total, [pair])
     # Dvě sazby: součet obou řádků rekapitulace.
     for i, (r1, b1, v1) in enumerate(pairs):
         for r2, b2, v2 in pairs[i + 1:]:
@@ -77,8 +75,28 @@ def consistent_totals(text: str) -> set[Decimal]:
                 continue
             total = b1 + v1 + b2 + v2
             if total in amounts:
-                out.add(total)
+                out.setdefault(total, sorted([(r1, b1, v1), (r2, b2, v2)], reverse=True))
     return out
+
+
+def consistent_totals(text: str) -> set[Decimal]:
+    """Částky s DPH, které na dokladu sedí s rekapitulací (základ + daň).
+
+    Bere se jen součet, který v textu opravdu STOJÍ — jinak by kdejaká
+    dvojice čísel „vytvořila" celkovou částku, která na dokladu není.
+    """
+    return set(_breakdowns(text))
+
+
+def breakdown_from_text(text: str) -> list:
+    """Rozpis DPH z textu dokladu (v0.14.0): řádky rekapitulace, které na
+    sebe sedí a dávají nejvyšší součet. Prázdné, když rekapitulace není."""
+    from .types import VatLine
+
+    found = _breakdowns(text)
+    if not found:
+        return []
+    return [VatLine(rate, base, vat, "text") for rate, base, vat in found[max(found)]]
 
 
 def _rounded_match(total: Decimal, candidate: Decimal) -> bool:
@@ -114,3 +132,81 @@ def check_total(text: str, total) -> tuple[str, Decimal | None]:
     if top > total or total not in amounts_in_text(text):
         return "rozpor", top
     return "nevim", None
+
+
+# --- Kontrola rozpisu DPH (v0.14.0) ----------------------------------------------
+
+# Tolerance podle běžné praxe:
+# - DPH jedné sazby proti základ × sazba: do 1 Kč. Daň se počítá z položek
+#   a zaokrouhluje po položkách, takže se od základ × sazba legitimně liší
+#   o haléře až desítky haléřů.
+# - Součet základ + DPH proti částce: celá koruna = doklad zaokrouhlený na
+#   koruny (hotovost, „Zaokrouhlení") → do 1 Kč; jinak do 5 haléřů (drift
+#   systémů, které celkem sčítají z řádků s DPH).
+# - Součet řádků bez DPH proti základu: do 1 Kč.
+VAT_TOLERANCE = Decimal("1.00")
+SUM_TOLERANCE = Decimal("0.05")
+ROUNDED_SUM_TOLERANCE = Decimal("0.99")
+LINES_TOLERANCE = Decimal("1.00")
+
+
+@dataclass(frozen=True)
+class VatIssue:
+    kind: str            # "dph" | "soucet" | "radky"
+    difference: Decimal  # o kolik (kladné číslo)
+    message: str
+
+
+def czk(value) -> str:
+    """1234.5 → „1 234,50" (bez měny)."""
+    value = Decimal(value).quantize(_CENT)
+    sign = "-" if value < 0 else ""
+    whole, cents = f"{abs(value):.2f}".split(".")
+    groups = []
+    while whole:
+        groups.insert(0, whole[-3:])
+        whole = whole[:-3]
+    return f"{sign}{' '.join(groups)},{cents}"
+
+
+def _rate_label(rate) -> str:
+    return f"{Decimal(rate).normalize():f} %".replace(".", ",")
+
+
+def check_vat(breakdown, total=None, *, lines_total=None, deposit: bool = False) -> list:
+    """Sedí rozpis DPH sám se sebou, s částkou a s řádky? Vrací :class:`VatIssue`.
+
+    Varování, ne zákaz: záloha (``deposit``) a zaokrouhlení legitimně
+    nesedí, proto se součet s částkou u dokladu s odečtenou zálohou
+    nekontroluje a zaokrouhlení má toleranci.
+    """
+    issues = []
+    lines = [l for l in breakdown or () if l is not None]
+    if not lines:
+        return issues
+    for line in lines:
+        if line.rate is None:
+            continue
+        expected = _vat(line.base, Decimal(line.rate))
+        diff = abs(expected - line.vat)
+        if diff > VAT_TOLERANCE:
+            issues.append(VatIssue("dph", diff, (
+                f"DPH nesedí o {czk(diff)} Kč: sazba {_rate_label(line.rate)}, základ "
+                f"{czk(line.base)} → DPH má být {czk(expected)}, na dokladu {czk(line.vat)}.")))
+    base_sum = sum((l.base for l in lines), Decimal("0"))
+    gross = base_sum + sum((l.vat for l in lines), Decimal("0"))
+    if total is not None and not deposit:
+        total = Decimal(total).quantize(_CENT)
+        diff = abs(abs(total) - gross)
+        rounded = total == total.to_integral_value()
+        if diff > (ROUNDED_SUM_TOLERANCE if rounded else SUM_TOLERANCE):
+            issues.append(VatIssue("soucet", diff, (
+                f"DPH nesedí o {czk(diff)} Kč: základ + DPH = {czk(gross)}, "
+                f"celková částka dokladu {czk(total)}.")))
+    if lines_total is not None:
+        diff = abs(Decimal(lines_total) - base_sum)
+        if diff > LINES_TOLERANCE:
+            issues.append(VatIssue("radky", diff, (
+                f"Součet řádků bez DPH ({czk(lines_total)}) nesedí se základem daně "
+                f"({czk(base_sum)}) – rozdíl {czk(diff)} Kč.")))
+    return issues
