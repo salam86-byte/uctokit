@@ -1,21 +1,41 @@
-"""Orchestrace extrakce – žebřík ISDOC → text+LLM → sken (vision/OCR)+LLM.
+"""Orchestrace extrakce – žebřík ISDOC → text+LLM → sken (OCR+LLM, vision)+LLM.
 
 Čisté funkce nad dataclassami. LLM se předává jako :class:`LLMInvoiceExtractor`
 (v testech falešný), nebo se sestaví z konfigurace.
+
+v0.13.0 (logika převzatá z HUBu, viz ``vision.py`` a ``guards.py``):
+
+* sken a fotka se čtou OCR (otočení, narovnání) A vision modelem; vision
+  doplňuje a ověřuje, nepřebíjí — a ``raw_text`` je OCR text, takže nad
+  skenem fungují i textové kontroly a vzory dodavatelů,
+* textové PDF s nízkou jistotou zachrání vision (``vision_fallback_threshold``),
+* vision vidí první stránky A POSLEDNÍ (součet dlouhé faktury), po selhání
+  se zkusí znovu (studený start modelu),
+* ISDOC / Factur-X vložený v PDF má přednost před textem,
+* rekapitulace DPH ověřuje částku (``totals.py``),
+* volitelně: vlastní identita (dodavatel jsme my), paměť dodavatelů,
+  doptání chybějícího účtu.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from typing import Callable
 
+from . import einvoice as _einvoice
+from . import guards as _guards
+from . import images as _images
 from . import ocr as _ocr
 from . import pdf_text as _pdf
 from . import qr as _qr
 from . import validators as _V
+from . import vision as _vision
 from . import xlsx_text as _xlsx
-from .heuristics import extract_from_text, prepaid_total
+from .guards import OwnIdentity
+from .heuristics import extract_from_text, looks_like_cash_receipt, prepaid_total
 from .isdoc import parse_isdoc
+from .memory import SupplierLookup, find_known, reconcile_with_known
 from .llm.base import LLMConfig, LLMInvoiceExtractor, build_provider
 from .scoring import overall_confidence, rescore
 from .types import (
@@ -39,7 +59,80 @@ class ExtractionConfig:
     enable_llm: bool = True
     enable_ocr: bool = True
     min_text_chars: int = 40
+    # Kolik stránek ukázat vision modelu: prvních N-1 a poslední.
     vision_max_pages: int = 3
+    # Textové PDF pod touhle celkovou jistotou dostane druhé čtení obrázkem
+    # (rozbitý font, podpis místo textu…). None = nikdy.
+    vision_fallback_threshold: float | None = 0.6
+    # Sken/fotka: vision čte vedle OCR vždy (doplní a ověří), ne jen místo něj.
+    scan_vision: bool = True
+    vision_retries: int = 1
+    vision_retry_delay: float = 2.0
+    ocr_lang: str = _ocr.DEFAULT_LANG
+    ocr_max_pages: int = _ocr.OCR_MAX_PAGES
+    # Vlastní identita („my" = odběratel): oprava dodavatele, který vyšel
+    # jako my, a výmaz našeho DIČ/účtu z polí dodavatele. None = nekontroluje se.
+    own_identity: OwnIdentity | None = None
+    # IČO → název z rejstříku (ARES) pro dodavatele opraveného z textu.
+    supplier_name_lookup: Callable[[str], str] | None = None
+    # Paměť dodavatelů: (ičo, klíč_účtu) → KnownSupplier | None.
+    known_suppliers: SupplierLookup | None = None
+    # Chybí-li účet a doklad ho mít má, zeptat se vision modelu dvakrát.
+    ask_missing_account: bool = False
+
+
+class _Context:
+    """Co se během jednoho vytěžení spočítá jednou a sdílí: OCR, obrázky."""
+
+    def __init__(self, document, config, extractor):
+        self.document = document
+        self.config = config
+        self.extractor = extractor
+        self.ocr: _ocr.OcrResult | None = None
+        self._images: list[bytes] | None = None
+        self._vision: ExtractedInvoice | None = None
+        self.vision_tried = False
+
+    @property
+    def vision_available(self) -> bool:
+        return bool(self.extractor and self.config.enable_llm
+                    and getattr(self.extractor, "supports_vision", False))
+
+    def images(self) -> list[bytes]:
+        """Stránky pro vision: narovnané z OCR, jinak render (první + poslední)."""
+        if self._images is None:
+            max_pages = self.config.vision_max_pages
+            if self.ocr is not None and self.ocr.pages:
+                self._images = _ocr.page_images_for_vision(self.ocr, max_pages=max_pages)
+            elif self.document.looks_like_image:
+                prepared = _images.prepare_photo(self.document.content)
+                self._images = [prepared or self.document.content]
+            elif _is_pdf(self.document):
+                self._images = _pdf.render_page_images(
+                    self.document.content, max_pages=max_pages, include_last=True)
+            else:
+                self._images = []
+        return self._images
+
+    def read_vision(self) -> tuple[ExtractedInvoice | None, str]:
+        """Jedno čtení vision modelem na celé vytěžení (s opakováním)."""
+        if self.vision_tried:
+            return self._vision, ""
+        self.vision_tried = True
+        images = self.images()
+        if not images:
+            return None, ""
+        vis, error = _vision.call_vision(
+            self.extractor, images, retries=self.config.vision_retries,
+            delay=self.config.vision_retry_delay)
+        if vis is not None and not any(f.is_present for _, f in vis.items()):
+            vis = None
+        self._vision = vis
+        return vis, error
+
+
+def _is_pdf(document) -> bool:
+    return document.looks_like_pdf or (document.content or b"").lstrip()[:5] == b"%PDF-"
 
 
 def extract(
@@ -57,12 +150,13 @@ def extract(
         inv = parse_isdoc(content)
         if inv is not None:
             warnings = rescore(inv, None)
-            return ExtractionResult(
+            result = ExtractionResult(
                 invoice=inv,
                 method=SOURCE_ISDOC,
                 overall_confidence=overall_confidence(inv),
                 warnings=warnings,
             )
+            return _finish(result, _Context(document, config, None))
 
     # 2) QR Platba / QR Faktura (deterministické) – nejjistější zdroj po ISDOCu.
     #    Běžné QR Platba ale neobsahuje dodavatele, IČO ani datum vystavení,
@@ -72,31 +166,42 @@ def extract(
         qr_inv = _qr.extract_from_qr(document)
     except Exception:
         qr_inv = None
+
+    # 3) ISDOC / Factur-X vložený v PDF (v0.13.0) — přesný jako samotný ISDOC.
+    embedded, embedded_kind = None, ""
+    if _is_pdf(document):
+        embedded, embedded_kind = _einvoice.from_pdf(content)
+
     run_config = config
-    if qr_inv is not None and _qr_covers_invoice(qr_inv):
+    if (qr_inv is not None and _qr_covers_invoice(qr_inv)) or (
+            embedded is not None and _structured_covers_invoice(embedded)):
         run_config = replace(config, enable_llm=False)
 
-    result = _run_ladder(document, run_config, llm)
+    ctx = _Context(document, config, _resolve_llm(config, llm))
+    result = _run_ladder(document, run_config, ctx)
+    if embedded is not None:
+        result = _apply_structured(result, embedded, embedded_kind)
     if qr_inv is not None:
         result = _apply_qr(result, qr_inv)
-    return result
+    return _finish(result, ctx)
 
 
-def _run_ladder(document, config, llm) -> ExtractionResult:
-    """Zbytek žebříčku pod QR: text+LLM → sken (vision/OCR)+LLM."""
+def _run_ladder(document, config, ctx) -> ExtractionResult:
+    """Zbytek žebříčku pod QR: text+LLM → sken (OCR+LLM, vision)."""
     content = document.content or b""
-    extractor = _resolve_llm(config, llm)
+    extractor = ctx.extractor
 
     # PDF s textovou vrstvou.
     if document.looks_like_pdf:
         raw_text = _pdf.extract_text(content)
         if not _pdf.is_scanned(raw_text, min_chars=config.min_text_chars):
-            return _from_text(
+            result = _from_text(
                 raw_text, extractor, config,
                 heur_source=SOURCE_HEURISTIC,
                 method_with_llm="pdf-text+llm", method_plain="pdf-text",
             )
-        return _from_scan(document, raw_text, extractor, config)
+            return _vision_rescue(result, config, ctx)
+        return _from_pixels(document, raw_text, extractor, config, ctx, is_pdf=True)
 
     # Tabulková faktura (XLSX) – sešit zploštíme na text a jedeme textovou cestou.
     if document.looks_like_xlsx or document.looks_like_xls:
@@ -108,9 +213,9 @@ def _run_ladder(document, config, llm) -> ExtractionResult:
             method_with_llm="xlsx+llm", method_plain="xlsx",
         )
 
-    # Obrázek (sken jako PNG/JPG).
+    # Obrázek (sken jako PNG/JPG, fotka účtenky).
     if document.looks_like_image:
-        return _from_image(document, extractor, config)
+        return _from_pixels(document, "", extractor, config, ctx, is_pdf=False)
 
     # Neznámý typ: zkus text (pdfplumber si někdy poradí), jinak prázdné.
     raw_text = _pdf.extract_text(content)
@@ -216,7 +321,10 @@ def _from_text(
     raw_text, extractor, config, *, heur_source, method_with_llm, method_plain,
 ) -> ExtractionResult:
     warnings: list[str] = []
-    heur = extract_from_text(raw_text, source=heur_source)
+    own = getattr(config, "own_identity", None)
+    heur = extract_from_text(raw_text, source=heur_source,
+                             own_icos=own.icos if own else (),
+                             own_names=own.names if own else ())
 
     llm_inv, llm_used = None, False
     if extractor and config.enable_llm and (raw_text or "").strip():
@@ -232,6 +340,9 @@ def _from_text(
     merged, merge_warnings = _merge(llm_inv, heur, text=raw_text or "")
     warnings.extend(merge_warnings)
     _apply_prepaid(merged, raw_text or "")
+    if (not merged.supplier_account.is_present and not merged.supplier_iban.is_present
+            and looks_like_cash_receipt(raw_text or "")):
+        merged.payment_in_cash = True
     warnings.extend(rescore(merged, raw_text))
 
     method = method_with_llm if llm_used else method_plain
@@ -265,87 +376,196 @@ def _apply_prepaid(inv: ExtractedInvoice, text: str) -> None:
     inv.amount_due = Decimal("0.00")
 
 
-def _from_scan(document, raw_text, extractor, config) -> ExtractionResult:
+def _from_pixels(document, layer_text, extractor, config, ctx, *, is_pdf) -> ExtractionResult:
+    """Sken (PDF bez textové vrstvy) nebo fotka: OCR + LLM, vision doplní.
+
+    Do v0.12.0 vyhrál buď vision, NEBO OCR — a po vision zůstal ``raw_text``
+    prázdný, takže nad skenem nefungovalo nic, co čte text dokladu (vzory
+    dodavatelů, kontrola DUZP, rekapitulace DPH, „jiné IČO v textu").
+    Teď se čte obojí a vision jen doplní a ověří (HUB, ``vision.py``).
+    """
     warnings: list[str] = []
+    what = "Naskenovaný doklad" if is_pdf else "Obrázek"
 
-    # a) Vision LLM (preferováno, když je vision model k dispozici).
-    if extractor and config.enable_llm and extractor.supports_vision:
-        images = _pdf.render_page_images(document.content, max_pages=config.vision_max_pages)
-        if images:
-            try:
-                vis = extractor.from_images(images)
-                if any(f.is_present for _, f in vis.items()):
-                    warnings.extend(rescore(vis, raw_text or None))
-                    return ExtractionResult(
-                        invoice=vis,
-                        method=SOURCE_VISION,
-                        overall_confidence=overall_confidence(vis),
-                        warnings=warnings,
-                        raw_text=raw_text or None,
-                    )
-            except Exception as exc:
-                warnings.append(
-                    "Vision extrakce selhala – zkouším OCR. "
-                    + describe_llm_failure(extractor, exc)
-                )
-
-    # b) OCR → textová cesta.
     if config.enable_ocr:
-        ocr_text = _ocr.ocr_pdf(document.content)
-        if ocr_text.strip():
-            result = _from_text(
-                ocr_text, extractor, config,
-                heur_source=SOURCE_OCR,
-                method_with_llm="ocr+llm", method_plain="ocr",
-            )
-            result.warnings = warnings + result.warnings
-            return result
+        ctx.ocr = _ocr.ocr_document(document.content, is_pdf=is_pdf, lang=config.ocr_lang,
+                                    max_pages=config.ocr_max_pages)
+    ocr_text = ctx.ocr.text if ctx.ocr is not None else ""
 
+    if ocr_text.strip():
+        result = _from_text(
+            ocr_text, extractor, config,
+            heur_source=SOURCE_OCR,
+            method_with_llm="ocr+llm", method_plain="ocr",
+        )
+        if layer_text and layer_text.strip():
+            # Textová vrstva skenu (podpis, razítko) — ať se dá taky číst.
+            result.raw_text = layer_text.strip() + "\n" + (result.raw_text or "")
+        if config.enable_llm and ctx.vision_available and config.scan_vision:
+            vis, error = ctx.read_vision()
+            if vis is not None:
+                _vision.merge_vision(result, vis, text_is_ocr=True,
+                                     ocr_confidence=ctx.ocr.confidence)
+            elif error:
+                warnings.append("Vision extrakce selhala – použit jen OCR text. " + error)
+        result.warnings = warnings + result.warnings
+        return result
+
+    # Bez OCR textu (OCR není nainstalované nebo nic nepřečetlo): jen vision.
+    if config.enable_llm and ctx.vision_available:
+        vis, error = ctx.read_vision()
+        if vis is not None:
+            warnings.extend(rescore(vis, layer_text or None))
+            return ExtractionResult(
+                invoice=vis,
+                method=SOURCE_VISION,
+                overall_confidence=overall_confidence(vis),
+                warnings=warnings,
+                raw_text=layer_text or None,
+            )
+        if error:
+            warnings.append(f"Vision extrakce selhala. {error}")
+
+    if is_pdf:
+        hint = "Naskenovaný doklad se nepodařilo přečíst (chybí vision model i OCR)."
+    else:
+        hint = "Obrázek se nepodařilo přečíst (chybí vision model i OCR)."
+    if config.enable_ocr and _ocr_installed():
+        hint = f"{what} se nepodařilo přečíst – OCR v něm nenašlo text."
     return ExtractionResult(
         invoice=ExtractedInvoice(),
         method="",
         overall_confidence=0.0,
-        warnings=warnings + ["Naskenovaný doklad se nepodařilo přečíst (chybí vision model i OCR)."],
-        raw_text=raw_text or None,
+        warnings=warnings + [hint],
+        raw_text=layer_text or None,
     )
 
 
-def _from_image(document, extractor, config) -> ExtractionResult:
-    warnings: list[str] = []
-    if extractor and config.enable_llm and extractor.supports_vision:
-        try:
-            vis = extractor.from_images([document.content])
-            if any(f.is_present for _, f in vis.items()):
-                warnings.extend(rescore(vis, None))
-                return ExtractionResult(
-                    invoice=vis,
-                    method=SOURCE_VISION,
-                    overall_confidence=overall_confidence(vis),
-                    warnings=warnings,
-                )
-        except Exception as exc:
+def _ocr_installed() -> bool:
+    return _ocr.tesseract_available()
+
+
+def _vision_rescue(result: ExtractionResult, config, ctx) -> ExtractionResult:
+    """Textové PDF s nízkou jistotou: druhé čtení obrázkem (HUB, práh 0,6).
+
+    Textová vrstva bývá rozbitá (font bez mapování na znaky, „(cid:12)"),
+    nebo nese jen podpis a údaje jsou v obrázku. Obrázek pak doplní, co
+    text nedal — ověřené proti textu, kde to jde.
+    """
+    threshold = config.vision_fallback_threshold
+    if threshold is None or not (config.enable_llm and ctx.vision_available):
+        return result
+    if (result.overall_confidence or 0) >= threshold:
+        return result
+    vis, error = ctx.read_vision()
+    if vis is None:
+        if error:
+            result.warnings = list(result.warnings) + [
+                "Doklad se z textu přečíst nepodařilo a vision extrakce selhala. " + error]
+        return result
+    if not any(f.is_present for _, f in result.invoice.items()):
+        warnings = list(result.warnings) + rescore(vis, result.raw_text or None)
+        return ExtractionResult(
+            invoice=vis, method=SOURCE_VISION, overall_confidence=overall_confidence(vis),
+            warnings=warnings, raw_text=result.raw_text)
+    _vision.merge_vision(result, vis, text_is_ocr=False)
+    return result
+
+
+def _structured_covers_invoice(inv: ExtractedInvoice) -> bool:
+    """Vložený ISDOC/Factur-X má vše podstatné — AI se nemusí ptát."""
+    has_payment = (inv.supplier_account.is_present or inv.supplier_iban.is_present
+                   or inv.payment_in_cash)
+    return (has_payment and inv.total_amount.is_present
+            and (inv.supplier_ico.is_present or inv.supplier_dic.is_present)
+            and inv.invoice_number.is_present and inv.issue_date.is_present)
+
+
+def _apply_structured(result: ExtractionResult, embedded: ExtractedInvoice,
+                      kind: str) -> ExtractionResult:
+    """Pole z vloženého ISDOCu/Factur-X navrch — přesnější než text i obrázek."""
+    inv = result.invoice
+    warnings = list(result.warnings)
+    for name, ef in embedded.items():
+        if not ef.is_present:
+            continue
+        existing = getattr(inv, name)
+        if existing.is_present and not _values_agree(name, existing.value, ef.value) \
+                and name != "supplier_name":
             warnings.append(
-                "Vision extrakce z obrázku selhala – zkouším OCR. "
-                + describe_llm_failure(extractor, exc)
-            )
+                f"{name}: přiložený {kind.upper()} uvádí '{ef.value}', text '{existing.value}' "
+                f"- použit {kind.upper()}.")
+        setattr(inv, name, ef)
+    # Strojová faktura se přečetla — „nepodařilo přečíst" ze skenu neplatí.
+    warnings = [w for w in warnings if "nepodařilo přečíst" not in w]
+    if embedded.payment_in_cash:
+        inv.payment_in_cash = True
+    if embedded.amount_due is not None:
+        inv.amount_due = embedded.amount_due
+    base = result.method
+    result.method = kind if not base else f"{kind}+{base}"
+    result.overall_confidence = overall_confidence(inv)
+    result.warnings = warnings
+    result.notes["embedded"] = kind
+    return result
 
-    if config.enable_ocr:
-        ocr_text = _ocr.ocr_image(document.content)
-        if ocr_text.strip():
-            result = _from_text(
-                ocr_text, extractor, config,
-                heur_source=SOURCE_OCR,
-                method_with_llm="ocr+llm", method_plain="ocr",
-            )
-            result.warnings = warnings + result.warnings
-            return result
 
-    return ExtractionResult(
-        invoice=ExtractedInvoice(),
-        method="",
-        overall_confidence=0.0,
-        warnings=warnings + ["Obrázek se nepodařilo přečíst (chybí vision model i OCR)."],
-    )
+def _finish(result: ExtractionResult, ctx) -> ExtractionResult:
+    """Ochrany nad hotovým výsledkem (guards.py) a paměť dodavatelů.
+
+    Do ``result.notes`` zapíše, co udělaly: ``guard_warnings`` (varování
+    ochran, ať je aplikace umí ukázat zvlášť), ``cleared`` (pole, která
+    vytěžení našlo a ochrana zahodila — aplikace je při přepsání má smazat
+    i u sebe) a ``guards_applied`` (ochrany proběhly, druhé kolo netřeba).
+    """
+    config = ctx.config
+    inv = result.invoice
+    before = {name for name, f in inv.items() if f.is_present}
+    guard_warnings: list[str] = []
+    own = config.own_identity
+
+    if own:
+        def from_image():
+            if not ctx.vision_available:
+                return None
+            vis, _ = ctx.read_vision()
+            return vis
+
+        fixed, is_us = _guards.fix_own_identity(
+            result, own, read_images=from_image, name_lookup=config.supplier_name_lookup)
+        guard_warnings += fixed
+        if is_us:
+            result.notes["supplier_is_us"] = _guards.SUPPLIER_IS_US
+        guard_warnings += _guards.clear_own_details(inv, own)
+
+    guard_warnings += _guards.drop_invented_account(inv)
+
+    if config.ask_missing_account and ctx.vision_available and _guards.should_ask_account(result):
+        images = ctx.images()
+        if images:
+            provider = getattr(ctx.extractor, "provider", ctx.extractor)
+            account, notes = _guards.ask_account(provider, images)
+            if account:
+                inv.supplier_account = Field(account, 0.7, SOURCE_VISION, account)
+            guard_warnings += notes
+
+    warnings = list(result.warnings) + guard_warnings
+    if config.known_suppliers is not None:
+        try:
+            known = find_known(inv, config.known_suppliers)
+        except Exception:
+            known = None
+        recon = reconcile_with_known(inv, known)
+        warnings += recon["warnings"]
+        if recon["known"]:
+            result.notes["known_fields"] = recon["known"]
+
+    result.notes["guards_applied"] = bool(own) or config.ask_missing_account
+    result.notes["guard_warnings"] = guard_warnings
+    result.notes["cleared"] = sorted(before - {n for n, f in inv.items() if f.is_present})
+    result.warnings = warnings
+    result.overall_confidence = overall_confidence(inv)
+    return result
 
 
 # --- Slučování LLM + heuristik ----------------------------------------------
@@ -410,6 +630,19 @@ def _merge(llm_inv: ExtractedInvoice | None, heur: ExtractedInvoice, text: str =
                 # jedna z hodnot, vyhraje PLATNÁ — neplatná hodnota (typicky
                 # halucinace LLM) nikdy není správně, i kdyby ji dala „jistější"
                 # cesta. Jen jedna z hodnot neplatná → vezmi tu druhou.
+                # Částka: rozhodne rekapitulace DPH (v0.13.0) — model občas
+                # vezme řádek jedné sazby nebo mezisoučet.
+                if name == "total_amount" and text:
+                    from .totals import check_total
+
+                    if (check_total(text, hf.value)[0] == "ok"
+                            and check_total(text, lf.value)[0] != "ok"):
+                        setattr(result, name, Field(hf.value, max(0.5, hf.confidence),
+                                                    hf.source, hf.raw))
+                        warnings.append(
+                            f"{name}: LLM '{lf.value}' nesedí na rekapitulaci DPH, "
+                            f"použita '{hf.value}', která sedí.")
+                        continue
                 validator = _FIELD_VALIDATORS.get(name)
                 if validator is not None:
                     lf_ok, hf_ok = validator(str(lf.value)), validator(str(hf.value))

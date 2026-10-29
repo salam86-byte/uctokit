@@ -193,6 +193,10 @@ class ExtractionResult:
     overall_confidence: float = 0.0
     warnings: list[str] = field(default_factory=list)
     raw_text: str | None = None
+    # Poznámky pro aplikaci (v0.13.0), např. ``supplier_is_us`` (text pro
+    # člověka: dodavatel vyšel jako my a jiný se nenašel), ``known_fields``
+    # (pole potvrzená pamětí dodavatele), ``embedded`` (isdoc/facturx v PDF).
+    notes: dict = field(default_factory=dict)
 
     def to_legacy_dict(self) -> dict:
         """Zpětně kompatibilní plochý dict ve tvaru původního extraktoru.

@@ -16,6 +16,27 @@ v libovolné aplikaci.
   zveřejněné bankovní účty) a VIES (platnost DIČ v EU + komu patří, tedy
   jediné ověření zahraničního dodavatele, který IČO nemá).
 
+## Vytěžování skenů a fotek (v0.13.0)
+
+Logika, kterou si dřív každá aplikace držela sama (HUB `extraction.py`/`risk.py`,
+stavis `doklady/ochrany.py`), je v jádru:
+
+- **Sken a fotka** se čtou OCR (otočení stránky o 90/180° podle OSD ověřené
+  věrohodností textu, narovnání o pár stupňů, `ces+eng`) a AI nad textem; vision model
+  čte vedle a jen **doplňuje a ověřuje** (`vision.merge_vision`): číslo z obrázku musí
+  v textu stát, u špatně čitelného OCR vyhraje obrázek. `raw_text` je i u skenu.
+- **Textové PDF s nízkou jistotou** dostane druhé čtení obrázkem (`vision_fallback_threshold`).
+- Vision vidí **první stránky i poslední**, po selhání se zkusí znovu.
+- **ISDOC / Factur-X přiložený v PDF** má přednost (`einvoice.py`).
+- **Rekapitulace DPH** ověřuje částku: základ + DPH = celkem (`totals.py`).
+- Volitelně (`ExtractionConfig`): `own_identity` – dodavatel vyšlý jako „my", naše
+  DIČ/účty pryč; `known_suppliers` – paměť dodavatelů, pozná dodavatele i podle účtu;
+  `ask_missing_account` – dvojí dotaz na účet, bere se jen shoda (`guards.py`, `memory.py`).
+- `guards.degraded()` – pojistka, aby opakované vytěžení s výpadkem AI nepřepsalo dobrá data.
+- `images.prepare_photo()` – pracovní kopie fotky (EXIF, HEIC, zmenšení, kontrast).
+
+Přesnost před/po měří [`eval/`](eval/README.md), výsledky jsou v [`docs/eval.md`](docs/eval.md).
+
 ## Instalace
 
 ```bash
@@ -26,7 +47,7 @@ Těžké a systémově závislé části jsou volitelné extras (importy v balí
 funkce se aktivují, jen když si extra nainstaluješ):
 
 ```bash
-pip install "uctokit[ocr]"          # OCR skenů  – vyžaduje systémový tesseract + poppler
+pip install "uctokit[ocr]"          # OCR skenů  – vyžaduje systémový tesseract (+ces, eng, osd)
 pip install "uctokit[qr-fallback]"  # záložní QR dekodéry – pyzbar vyžaduje systémový zbar
 ```
 

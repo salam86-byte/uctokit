@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uctokit"
-version = "0.12.0"
+version = "0.13.0"
 description = "Frameworkově neutrální jádro pro zpracování přijatých faktur, plateb (Fio) a registrů (ARES/MFČR). Čistý Python, bez závislosti na web frameworku."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -24,8 +24,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# OCR skenovaných faktur a render pro vision LLM. Vyžaduje i systémové binárky:
-# tesseract (pytesseract) a poppler (pdf2image).
+# OCR skenovaných faktur. Vyžaduje systémový tesseract (+ jazyky ces, eng
+# a osd pro detekci otočení stránky). Render stránek jde od v0.13.0 přes
+# pypdfium2 z jádra; pdf2image (poppler) zůstává jen jako záloha.
 ocr = [
     "pdf2image>=1.16",
     "pytesseract>=0.3.10",

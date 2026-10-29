@@ -97,7 +97,9 @@ _TAXABLE_DATE_RE = re.compile(
     re.IGNORECASE,
 )
 _INVOICE_NUMBER_RE = re.compile(
-    r"(?:č\.?\s*faktury|(?:číslo|doklad)\s+faktury|daňový\s+doklad\s+číslo)"
+    r"(?:č\.?\s*faktury|(?:číslo|doklad)\s+faktury|daňový\s+doklad\s+(?:číslo|č\.)"
+    # v0.13.0: „Faktura – daňový doklad č. X", „Účtenka č. X" uprostřed řádku.
+    r"|(?:účtenka|paragon|faktura)[ \t]+(?:číslo|č\.))"
     r"[ \t]*:?[ \t]*([A-Z0-9][A-Z0-9./_-]{0,59})",
     re.IGNORECASE,
 )
@@ -181,13 +183,20 @@ def _field(value, raw=None) -> Field:
     return Field(value=value, confidence=BASE_CONFIDENCE, source=SOURCE_HEURISTIC, raw=raw)
 
 
-def extract_from_text(text: str, source: str = SOURCE_HEURISTIC) -> ExtractedInvoice:
-    """Vytěží co jde regexy. ``source`` umožní přeznačit původ (např. OCR)."""
+def extract_from_text(text: str, source: str = SOURCE_HEURISTIC, *,
+                      own_icos=(), own_names=()) -> ExtractedInvoice:
+    """Vytěží co jde regexy. ``source`` umožní přeznačit původ (např. OCR).
+
+    ``own_icos``/``own_names`` (v0.13.0): kdo je odběratel („my"). Jeho IČO
+    se za dodavatele nebere a jeho název se z řádku sloučených sloupců
+    (``Dodavatel: Odběratel:`` vedle sebe) odstraní.
+    """
     inv = ExtractedInvoice()
     if not text:
         return inv
 
-    ico = _supplier_ico_match(text)
+    own = {V.normalize_ico(i) for i in own_icos if i}
+    ico = _supplier_ico_match(text, own)
     if ico:
         inv.supplier_ico = _field(V.normalize_ico(ico.group(1)), raw=ico.group(1))
 
@@ -238,23 +247,38 @@ def extract_from_text(text: str, source: str = SOURCE_HEURISTIC) -> ExtractedInv
         if taxable_date:
             inv.taxable_date = _field(taxable_date, raw=taxable.group(1))
 
-    number = _LEADING_INVOICE_NUMBER_RE.search(text) or _INVOICE_NUMBER_RE.search(text)
+    # Číslo dokladu obsahuje číslici — „Faktura" nad „Číslo faktury: …" by
+    # jinak dalo slovo „faktury".
+    number = next((m for rx in (_LEADING_INVOICE_NUMBER_RE, _INVOICE_NUMBER_RE)
+                   for m in rx.finditer(text) if re.search(r"\d", m.group(1))), None)
     if number:
         inv.invoice_number = _field(number.group(1).strip(), raw=number.group(0))
 
     supplier = _XLSX_HEADER_SUPPLIER_RE.search(text)
     if supplier:
         inv.supplier_name = _field(supplier.group(1).strip(), raw=supplier.group(1))
+    else:
+        name = supplier_name_guess(text, ico, own_names)
+        if name:
+            inv.supplier_name = _field(name, raw=name)
 
-    keyed = _AMOUNT_KEYED_RE.search(text)
-    if keyed:
-        inv.total_amount = _field(V.normalize_amount(keyed.group(1)), raw=keyed.group(1))
+    keyed = _keyed_total(text)
+    if keyed is not None:
+        inv.total_amount = _field(V.normalize_amount(keyed), raw=keyed)
     else:
         amounts = [V.normalize_amount(m) for m in _AMOUNT_RE.findall(text)]
         amounts = [a for a in amounts if a is not None]
         if amounts:
             biggest = max(amounts)
             inv.total_amount = _field(biggest, raw=str(biggest))
+    # Rekapitulace DPH rozhodne (v0.13.0): částka, která na ni nesedí, je
+    # skoro jistě záhlaví sloupce, řádek položky nebo jiné číslo.
+    if inv.total_amount.is_present:
+        from .totals import check_total
+
+        status, podle_rekapitulace = check_total(text, inv.total_amount.value)
+        if status == "rozpor":
+            inv.total_amount = _field(podle_rekapitulace, raw=str(podle_rekapitulace))
 
     if inv.total_amount.is_present and not inv.currency.is_present:
         inv.currency = _field("CZK")
@@ -307,6 +331,170 @@ def _supplier_dic_match(text: str, ico_match):
     return min(matches, key=lambda m: abs(m.start() - ico_match.start()))
 
 
+def _lines_with_offsets(text: str):
+    offset = 0
+    for line in text.split("\n"):
+        yield offset, line
+        offset += len(line) + 1
+
+
+def _column_order(text: str) -> str | None:
+    """Hlavička se sloupci ``Dodavatel`` a ``Odběratel`` na jednom řádku."""
+    for _, line in _lines_with_offsets(text):
+        low = strip_diacritics(line).lower()
+        d, o = low.find("dodavatel"), low.find("odberatel")
+        if d >= 0 and o >= 0:
+            return "dodavatel-first" if d < o else "odberatel-first"
+    return None
+
+
+# Řádky, které nejsou názvem firmy (adresa, popisky, kontakty).
+_NOT_NAME_RE = re.compile(
+    r"\d|@|www\.|https?:|faktur|doklad|dodavatel|odb.?ratel|ú[čc]tenka|"
+    r"celkem|z[áa]klad|\bdph\b|sazba|splatnost|[úu]hrad|pl[áa]tc|datum|vystaven|"
+    r"tel\.|telefon|e-?mail|banka|bankovn|iban|swift|spisov|zaps[áa]n|rejst|"
+    r"republi|slovensk|česko|czechia|deutschland|germany|polska|austria|"
+    r"objedn|[čc][íi]slo|/",
+    re.IGNORECASE)
+_LEGAL_FORM_RE = re.compile(
+    r"(?:s\.\s?r\.\s?o\.|spol\.|a\.\s?s\.|v\.\s?o\.\s?s\.|k\.\s?s\.|z\.\s?s\.|"
+    r"gmbh|ltd|inc\.|sp\.\s?z\s?o\.\s?o|družstvo|příspěvková)", re.IGNORECASE)
+# Krátký text = účtenka/paragon: tam název bez právní formy (živnostník)
+# nad IČO stojí skoro vždy.
+_SHORT_DOC = 2500
+_SEPARATORS_RE = re.compile(r"\s+[·|•]\s+|\s{3,}")
+
+
+def _clean_name(candidate: str, own_names=()) -> str:
+    candidate = (candidate or "").strip(" :,-–;")
+    for own in own_names or ():
+        if own and own.lower() in candidate.lower():
+            i = candidate.lower().index(own.lower())
+            candidate = (candidate[:i] + candidate[i + len(own):]).strip(" :,-–;")
+    letters = sum(c.isalpha() for c in candidate)
+    if letters < 3 or len(candidate) > 80 or _NOT_NAME_RE.search(candidate):
+        return ""
+    # Šum z OCR: název začíná velkým písmenem, je to hlavně písmo a nemá
+    # v sobě svislítka, pomlčky z tabulek ani ©.
+    if not candidate[0].isupper() or letters < 0.6 * len(candidate.replace(" ", "")) \
+            or any(c in candidate for c in "|©—_=~<>[]{}\"«»"):
+        return ""
+    if len(_LEGAL_FORM_RE.findall(candidate)) > 1:
+        return ""  # dvě firmy v jednom řádku = slité sloupce, hranice se nepozná
+    return candidate
+
+
+def supplier_name_guess(text: str, ico_match=None, own_names=()) -> str:
+    """Název dodavatele bez AI (v0.13.0) — jen tam, kde ho layout prozradí.
+
+    1. ``Dodavatel: Název`` na jednom řádku,
+    2. řádek pod hlavičkou ``Dodavatel`` (u dvou sloupců vedle sebe jen
+       když víme, jak se jmenujeme my — jinak by se slil s odběratelem),
+    3. patička ``Název · adresa · IČO …`` (dodavatel jen malým dole),
+    4. nad řádkem s IČO dodavatele přes řádky adresy (účtenka, hlavička).
+
+    Prázdné, když si není jistý: název dodá model nebo rejstřík podle IČO.
+    """
+    lines = (text or "").split("\n")
+    short = len(text or "") < _SHORT_DOC
+
+    def plausible(name):
+        return bool(name) and (short or _LEGAL_FORM_RE.search(name) is not None)
+
+    for i, line in enumerate(lines):
+        # Jen popisek „Dodavatel:" (s dvojtečkou nebo samotný na řádku), ne
+        # věta „Dodavatel není plátcem DPH".
+        m = re.search(r"\bdodavatel\b\s*(?::|$|(?=\s+odb))", line, re.IGNORECASE)
+        if not m:
+            continue
+        rest = line[m.end():]
+        rest = re.split(r"odb[ěe]ratel", rest, flags=re.IGNORECASE)[0]
+        name = _clean_name(rest, own_names)
+        if plausible(name):
+            return name
+        two_columns = re.search(r"odb[ěe]ratel", line, re.IGNORECASE) is not None
+        if two_columns and not own_names:
+            break
+        for nxt in lines[i + 1:i + 3]:
+            if nxt.strip():
+                name = _clean_name(nxt, own_names)
+                if two_columns and name and len(name) == len(nxt.strip()):
+                    name = ""  # vlastní název se v řádku nenašel → nevíme, kde je hranice
+                if plausible(name):
+                    return name
+                break
+        break
+    if ico_match is None:
+        return ""
+    start = text.rfind("\n", 0, ico_match.start()) + 1
+    end = text.find("\n", ico_match.end())
+    ico_line = text[start:end if end != -1 else len(text)]
+    parts = _SEPARATORS_RE.split(ico_line)
+    if len(parts) > 1:
+        name = _clean_name(parts[0], own_names)
+        if plausible(name):
+            return name
+    if len(_ICO_RE.findall(ico_line)) > 1:
+        return ""
+    line_no = text.count("\n", 0, ico_match.start())
+    for back in range(1, 5):
+        if line_no - back < 0:
+            break
+        candidate = lines[line_no - back].strip()
+        if not candidate or re.search(r"\d", candidate):
+            continue  # prázdno a adresa: ulice s číslem, PSČ a obec
+        name = _clean_name(candidate, own_names)
+        if not name:
+            continue  # stát, kontakt
+        return name if plausible(name) else ""
+    return ""
+
+
+# Celková částka podle popisku, od nejjednoznačnějšího. Bere se POSLEDNÍ
+# výskyt na řádku s částkou — souhrn bývá dole. Obecné „celkem" jen s haléři
+# a na stejném řádku: dřív sebralo záhlaví sloupce „Celkem" nad položkami
+# a za ním první číslici další řádky („3x2,5" → 3,00).
+_TOTAL_LABELS = (
+    r"celkem\s+k\s+úhrad\w*|k\s+úhrad\w*|celkem\s+k\s+zaplacen\w*|k\s+zaplacen\w*",
+    r"celkem\s+(?:vč\.?|včetně|s)\s*DPH|celkov\w+\s+(?:částka|cena)|total\s+(?:due|amount)",
+    r"celkem(?:\s+kč)?",
+)
+_TOTAL_VALUE_RE = re.compile(
+    r"(?<![\d,.])((?:\d{1,3}(?:[ \u00a0.]\d{3})+|\d+)[.,]\d{2})(?![\d])")
+
+
+def _keyed_total(text: str) -> str | None:
+    for label in _TOTAL_LABELS:
+        rx = re.compile(label, re.IGNORECASE)
+        found = None
+        for line in text.split("\n"):
+            m = rx.search(line)
+            if not m:
+                continue
+            values = _TOTAL_VALUE_RE.findall(line[m.end():])
+            if values:
+                found = values[-1]
+        if found is not None:
+            return found
+    return None
+
+
+# Paragon / účtenka placená na místě (v0.13.0). Takový doklad nemá účet,
+# VS ani splatnost — a model si je u něj rád domyslí. „Kartou" sem nepatří:
+# doklad zaplacený kartou předem bývá i řádná faktura se splatností.
+_CASH_MARKERS = re.compile(
+    r"\b(?:hotov[ěe]|v\s+hotovosti|platba\s+hotov|zaplaceno\s+hotov|placeno\s+hotov|"
+    r"[úu][čc]tenka|paragon|pokladn[íi]\s+(?:doklad|blok)|cash)\b", re.IGNORECASE)
+_INVOICE_PAYMENT_MARKERS = re.compile(
+    r"splatnost|variabiln|bankovn[íi]\s+[úu][čc]et|[čc][íi]slo\s+[úu][čc]tu|\biban\b|"
+    r"p[řr]evodem", re.IGNORECASE)
+
+
+def looks_like_cash_receipt(text: str) -> bool:
+    """Doklad zaplacený hotově na místě (paragon), ne faktura k úhradě."""
+    return bool(_CASH_MARKERS.search(text or "")) and not _INVOICE_PAYMENT_MARKERS.search(text or "")
+
+
 def customer_icos(text: str) -> set[str]:
     """IČO označená v návěští jako odběratelova („IČO zákazníka : …")."""
     return {V.normalize_ico(m.group(1)) for m in _CUSTOMER_ICO_RE.finditer(text or "")}
@@ -328,15 +516,17 @@ def labeled_icos(text: str) -> list[str]:
     return out
 
 
-def _supplier_ico_match(text: str):
+def _supplier_ico_match(text: str, own=frozenset()):
     """Vybere IČO dodavatele, i když PDF promíchá dva sloupce.
 
-    U layoutu s oběma nadpisy ``Dodavatel``/``Odběratel`` bývá IČO
-    dodavatele blíž jeho bankovnímu účtu. Mimo tento konkrétní layout
-    zachováváme bezpečné původní chování a vezmeme první IČO. Číslo
-    s návěštím odběratele („IČO zákazníka") se nebere nikdy.
+    U layoutu s oběma nadpisy ``Dodavatel``/``Odběratel`` vedle sebe
+    (v0.13.0): řádek se dvěma IČO patří oběma sloupcům a pořadí sloupců
+    říká hlavička. Jinak bývá IČO dodavatele blíž jeho bankovnímu účtu.
+    Mimo tento layout zachováváme bezpečné původní chování a vezmeme první
+    IČO. Číslo s návěštím odběratele („IČO zákazníka") ani vlastní IČO
+    (``own``) se nebere nikdy.
     """
-    cizi = customer_icos(text)
+    cizi = customer_icos(text) | set(own or ())
     matches = [m for m in _ICO_RE.finditer(text)
                if V.normalize_ico(m.group(1)) not in cizi]
     if len(matches) < 2:
@@ -344,6 +534,12 @@ def _supplier_ico_match(text: str):
     lowered = text.lower()
     if "dodavatel" not in lowered or "odběratel" not in lowered:
         return matches[0]
+    columns = _column_order(text)
+    if columns is not None:
+        for line_start, line in _lines_with_offsets(text):
+            on_line = [m for m in matches if line_start <= m.start() < line_start + len(line)]
+            if len(on_line) >= 2:
+                return on_line[0] if columns == "dodavatel-first" else on_line[-1]
     anchor = _IBAN_RE.search(text) or _ACCOUNT_RE.search(text)
     if anchor is None:
         return matches[0]

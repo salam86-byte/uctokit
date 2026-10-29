@@ -17,3 +17,6 @@ htmlcov/
 
 # OS / editor
 .DS_Store
+
+# Eval: vyrobený korpus a výsledky měření (eval/README.md)
+eval/out/

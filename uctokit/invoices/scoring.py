@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from . import validators as V
 from .heuristics import strip_diacritics
+from .totals import check_total
 from .types import SOURCE_LLM, SOURCE_VISION, ExtractedInvoice
 
 _MIN, _MAX = 0.05, 0.99
@@ -75,6 +76,17 @@ def rescore(inv: ExtractedInvoice, raw_text: str | None) -> list[str]:
                 f.confidence = _clamp(base + 0.2)
             else:
                 f.confidence = _clamp(base)
+            # Rekapitulace DPH (v0.13.0): základ + daň = celkem je jediné
+            # místo, kde se částka dá ověřit, ne jen najít.
+            if amount and raw_text:
+                status, podle_rekapitulace = check_total(raw_text, amount)
+                if status == "ok":
+                    f.confidence = _clamp(f.confidence + 0.1)
+                elif status == "rozpor":
+                    f.confidence = _clamp(f.confidence - 0.25)
+                    warnings.append(
+                        f"Částka {amount} nesedí na rekapitulaci DPH na dokladu "
+                        f"(základ + DPH = {podle_rekapitulace}) – zkontrolujte.")
 
         elif name == "variable_symbol":
             in_text = V.token_in_text(str(f.value), raw_text)
