@@ -12,16 +12,27 @@ from typing import Protocol, runtime_checkable
 
 from .. import validators as V
 from ..types import ExtractedInvoice, Field, SOURCE_LLM, SOURCE_VISION
-from .prompts import SYSTEM_PROMPT, VISION_USER, build_user_text
+from .prompts import (
+    RECEIPT_SYSTEM,
+    RECEIPT_USER,
+    RECEIPT_USER_PARTS,
+    SYSTEM_PROMPT,
+    VISION_USER,
+    build_user_text,
+)
 
 # Hrubá důvěra podle cesty (finální doladí validátory ve scoring.rescore).
 BASE_TEXT_CONFIDENCE = 0.72
 BASE_VISION_CONFIDENCE = 0.65
 
 
+# Přímá napojení: model čte text i obrázky, vision_model je nepovinný.
+DIRECT_APIS = ("claude", "openai-cloud")
+
+
 @dataclass(frozen=True)
 class LLMEndpoint:
-    """Jeden endpoint: OpenAI-kompatibilní (lokální i cloud), nebo přímo Claude."""
+    """Jeden endpoint: OpenAI-kompatibilní (lokální i cloud), nebo přímo Claude / OpenAI."""
 
     base_url: str          # URL textového modelu, např. http://sglang:30000/v1
     model: str             # název textového modelu (Qwen…)
@@ -30,13 +41,23 @@ class LLMEndpoint:
     vision_base_url: str = ""  # URL vision modelu; prázdné = stejná jako base_url
     timeout: int = 60
     disable_thinking: bool = False  # u „thinking" modelů (Qwen3) vypne reasoning
-    # "openai" = /chat/completions, "claude" = Claude API (base_url pak může být prázdná)
+    # "openai" = cokoli s /chat/completions (vlastní server), "claude" = přímo Claude API,
+    # "openai-cloud" = přímo OpenAI (u obou přímých může být base_url prázdná)
     api: str = "openai"
-    effort: str = ""       # jen Claude: low | medium | high…; prázdné = podle disable_thinking
+    effort: str = ""       # jen přímá napojení: low | medium | high…; prázdné = podle disable_thinking
+    # Na co se endpoint používá: "" = text i obrázky, "text" / "images" = jen jedno.
+    # Dva endpointy tak můžou dělit práci (text na vlastním serveru, fotky Claude).
+    purpose: str = ""
 
     @property
     def supports_vision(self) -> bool:
-        return bool(self.vision_model) or self.api == "claude"
+        if self.purpose == "text":
+            return False
+        return bool(self.vision_model) or self.api in DIRECT_APIS
+
+    @property
+    def supports_text(self) -> bool:
+        return self.purpose != "images"
 
     @property
     def vision_url(self) -> str:
@@ -132,20 +153,33 @@ class LLMInvoiceExtractor:
         )
         return _payload_to_invoice(payload, SOURCE_VISION, BASE_VISION_CONFIDENCE)
 
+    def from_receipt_images(self, images: list[bytes], *, parts: bool = False):
+        """Fotka účtenky (v0.16.0) → :class:`~uctokit.invoices.receipts.ReceiptReading`.
+
+        ``parts``: obrázky jsou překrývající se části jednoho dokladu, ne stránky.
+        """
+        from ..receipts import reading_from_payload
+
+        payload = self.provider.complete_json(
+            system=RECEIPT_SYSTEM, user=RECEIPT_USER_PARTS if parts else RECEIPT_USER, images=images)
+        return reading_from_payload(
+            payload, _payload_to_invoice(payload, SOURCE_VISION, BASE_VISION_CONFIDENCE))
+
 
 def build_provider(config: LLMConfig | None) -> LLMProvider | None:
     """Sestaví (fallback) providera z konfigurace, nebo ``None`` když je vypnutá."""
     if not config or not config.enabled:
         return None
     from .claude import ClaudeProvider
+    from .openai import OpenAIProvider
     from .providers import FallbackProvider, OpenAICompatProvider
 
-    kinds = {"openai": OpenAICompatProvider, "claude": ClaudeProvider}
+    kinds = {"openai": OpenAICompatProvider, "claude": ClaudeProvider, "openai-cloud": OpenAIProvider}
     providers = []
     for endpoint in config.endpoints:
         if endpoint.api not in kinds:
             raise ValueError(f"Neznámé rozhraní AI: {endpoint.api}")
         providers.append(kinds[endpoint.api](endpoint))
-    if len(providers) == 1:
+    if len(providers) == 1 and not config.endpoints[0].purpose:
         return providers[0]
     return FallbackProvider(providers)

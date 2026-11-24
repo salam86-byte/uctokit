@@ -16,12 +16,30 @@ v libovolné aplikaci.
   zveřejněné bankovní účty) a VIES (platnost DIČ v EU + komu patří, tedy
   jediné ověření zahraničního dodavatele, který IČO nemá).
 
-## AI: OpenAI rozhraní nebo přímo Claude (v0.15.0)
+## AI: vlastní server, Claude, OpenAI (v0.15.0, v0.16.0)
 
-`LLMEndpoint(api="openai")` (výchozí) mluví `/chat/completions` – SGLang, Ollama, vLLM, cloud.
-`LLMEndpoint(api="claude", base_url="", model="claude-haiku-5-5", api_key=…)` volá přímo
-Claude API: výstup hlídá schéma, obrázky čte tentýž model (nebo `vision_model`), `effort`
-řídí přemýšlení. Spotřebu tokenů za doklad vrací `result.notes["llm_usage"]`.
+`LLMEndpoint(api=…)`:
+
+| `api` | co to je |
+|---|---|
+| `"openai"` (výchozí) | cokoli s `/chat/completions` – SGLang, Ollama, vLLM, vlastní server |
+| `"claude"` | přímo Claude API (`model="claude-haiku-5-5"`, `base_url=""`) |
+| `"openai-cloud"` | přímo OpenAI (`model="gpt-6-luna"`, `base_url=""`; EU: `https://eu.api.openai.com`) |
+
+Přímá napojení hlídají výstup schématem, obrázky čte tentýž model (nebo `vision_model`),
+`effort` řídí přemýšlení a klíč odejde jen po https. Endpointy se skládají:
+`purpose="text"` / `"images"` rozdělí práci (text na vlastním serveru, fotky Claude),
+další endpoint v řadě je záloha. Spotřeba tokenů je v `result.notes["llm_usage"]`
+a `["llm_usage_by_model"]`, výpadek zastoupený zálohou v `["llm_failures"]`.
+
+## Účtenky z fotky (v0.16.0)
+
+`ExtractionConfig(read_receipts=True)` čte fotky a skeny pokynem pro účtenky
+(`receipts.py`): prodejce, IČO, datum, zaplaceno, **DPH po sazbách**, **způsob platby**,
+co se koupilo a druh dokladu (účtenka / faktura / útržek z terminálu) –
+`result.notes["receipt"]`. Kontroluje základ + DPH = zaplaceno, IČO proti DIČ a datum;
+když něco nesedí, přečte snímek znovu po částech v plném rozlišení. Dlouhá účtenka se
+dělí rovnou. Faktura na fotce jde původní cestou.
 
 ## Vytěžování skenů a fotek (v0.13.0, v0.14.0)
 

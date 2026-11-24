@@ -92,3 +92,106 @@ def build_user_text(text: str, *, max_chars: int = 12000) -> str:
     """Sestaví uživatelskou zprávu z textu faktury (ořízne přebytek)."""
     snippet = (text or "")[:max_chars]
     return _USER_TEXT_TEMPLATE.format(text=snippet)
+
+
+# Schéma odpovědi pro přímá napojení (Claude, OpenAI). Částka jako text („13000.00“),
+# ne číslo – peníze nesmí projít přes float.
+def _nullable(kind: str = "string") -> dict:
+    return {"anyOf": [{"type": kind}, {"type": "null"}]}
+
+
+INVOICE_SCHEMA = {
+    "type": "object",
+    "properties": {key: _nullable() for key in FIELD_KEYS},
+    "required": list(FIELD_KEYS),
+    "additionalProperties": False,
+}
+
+
+# --- Účtenka z obrázku (v0.16.0) ---------------------------------------------------
+#
+# Samostatný pokyn, ne úprava SYSTEM_PROMPT: ten je odladěný na faktury. Účtenka
+# má jiné nástrahy (celkem po zaokrouhlení, hotovost a vráceno, číslo pokladny,
+# tankovací karta, útržek z terminálu) a navíc se z ní čte DPH a způsob platby.
+
+DOCUMENT_KINDS = ("receipt", "invoice", "card_slip", "other")
+PAYMENT_METHODS = ("cash", "card", "fleet_card", "voucher", "transfer", "unknown")
+RECEIPT_KEYS = FIELD_KEYS + ("document_kind", "payment_method", "description", "vat_lines")
+
+RECEIPT_SYSTEM = (
+    "Čteš fotky českých účtenek a paragonů (benzinky, stavebniny, hobby markety, "
+    "obchody, restaurace) a naskenovaných faktur. Papír bývá zmačkaný, vybledlý "
+    "a focený šikmo. Čti po znacích to, co na něm OPRAVDU STOJÍ; co nejde "
+    "spolehlivě přečíst, dej null – nedomýšlej a nedopočítávej. "
+    "Vrať POUZE jeden JSON objekt.\n"
+    "- document_kind: receipt = účtenka, paragon, zjednodušený daňový doklad; "
+    "invoice = faktura k úhradě převodem (má odběratele a splatnost); "
+    "card_slip = jen potvrzení z platebního terminálu (číslo karty s hvězdičkami, "
+    "TID/MID, autorizační kód, bez položek a bez DPH); other = něco jiného. "
+    "Účtenka, která má údaje o platbě kartou natištěné dole, je pořád receipt.\n"
+    "- supplier_name: právní název prodejce (firma, které patří IČO – ne název "
+    "pobočky, značky ani čerpací stanice, když je uvedena i firma), bez adresy\n"
+    "- supplier_ico: IČO prodejce, 8 číslic. IČO odběratele (zákazníka) sem nepatří. "
+    "Nezaměň s číslem pokladny, provozovny, terminálu ani s telefonem\n"
+    "- supplier_dic: DIČ prodejce, např. CZ12345679\n"
+    "- total_amount: kolik se SKUTEČNĚ zaplatilo – řádek CELKEM / K ÚHRADĚ po "
+    "zaokrouhlení a po slevách, s DPH. Nikdy ne přijatá hotovost, vráceno, "
+    "mezisoučet, základ daně ani cena za litr. Text s desetinnou tečkou (např. "
+    "1499.90)\n"
+    "- currency: třípísmenný kód (CZK, EUR)\n"
+    "- invoice_number: číslo účtenky / dokladu (popisek „Účtenka č.“, „Doklad“, "
+    "„Číslo dokladu“, „Paragon“). Ne FIK, BKP, PKP ani číslo pokladny\n"
+    "- issue_date: datum prodeje YYYY-MM-DD. Na účtence je den před měsícem; "
+    "dvoumístný rok je 20xx\n"
+    "- taxable_date: jen když je na dokladu zvláštní řádek DUZP, jinak null\n"
+    "- supplier_iban, supplier_account, variable_symbol, due_date: jen u faktury, "
+    "u účtenky null\n"
+    "- payment_method: cash = hotově; card = platební karta; fleet_card = tankovací "
+    "nebo firemní palivová karta (CCS, Shell Card, Axigon, EuroOil karta, UTA…) či "
+    "prodej na fakturu; voucher = stravenky, poukaz; transfer = převodem; "
+    "unknown = není uvedeno\n"
+    "- description: co se koupilo, nejvýš 80 znaků, podle položek (u paliva druh "
+    "a litry, např. „Natural 95, 41,20 l“; jinak 2–4 hlavní položky)\n"
+    "- vat_lines: rekapitulace DPH, jeden záznam na sazbu: rate = sazba v % (21, 12, "
+    "0…), base = základ daně, vat = daň, vše text s desetinnou tečkou. Jen co je "
+    "na dokladu vytištěné; když rekapitulace chybí, prázdný seznam. Sloupec "
+    "„celkem s DPH“ sem nepatří.\n"
+    "Sedí-li ti čtení: základ + daň přes všechny sazby = celkem (až na zaokrouhlení "
+    "na koruny). Když nesedí, přečti číslice znovu; čísla ale neupravuj, aby seděla."
+)
+
+RECEIPT_USER = (
+    "Na obrázku je doklad. Přečti ho a vrať JSON s poli: " + ", ".join(RECEIPT_KEYS) + "."
+)
+RECEIPT_USER_PARTS = (
+    "Na obrázcích je JEDEN doklad rozdělený na části za sebou (překrývají se – "
+    "řádek na přechodu je týž, nepočítej ho dvakrát). Přečti ho celý a vrať JSON s poli: "
+    + ", ".join(RECEIPT_KEYS) + "."
+)
+
+RECEIPT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **{key: _nullable() for key in FIELD_KEYS},
+        "document_kind": {"type": "string", "enum": list(DOCUMENT_KINDS)},
+        "payment_method": {"type": "string", "enum": list(PAYMENT_METHODS)},
+        "description": _nullable(),
+        "vat_lines": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"rate": {"type": "string"}, "base": {"type": "string"},
+                               "vat": {"type": "string"}},
+                "required": ["rate", "base", "vat"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": list(RECEIPT_KEYS),
+    "additionalProperties": False,
+}
+
+
+def schema_for(system: str) -> dict | None:
+    """Schéma odpovědi podle pokynu; jiné dotazy (účet dodavatele) mají jiná pole."""
+    return {SYSTEM_PROMPT: INVOICE_SCHEMA, RECEIPT_SYSTEM: RECEIPT_SCHEMA}.get(system)

@@ -142,10 +142,16 @@ def call_vision(extractor, images: list[bytes], *, retries: int = 1,
     nestihne, než se nahraje (HUB, ollama). Bez opakování se prázdný
     výsledek uložil natrvalo a sken se „nedal analyzovat".
     """
+    return call_with_retry(lambda: extractor.from_images(images), extractor,
+                           retries=retries, delay=delay)
+
+
+def call_with_retry(call, extractor, *, retries: int = 1, delay: float = 2.0):
+    """``(výsledek, chyba)`` – po selhání to zkusí znovu."""
     last = ""
     for attempt in range(retries + 1):
         try:
-            return extractor.from_images(images), ""
+            return call(), ""
         except Exception as exc:
             from .pipeline import describe_llm_failure
 

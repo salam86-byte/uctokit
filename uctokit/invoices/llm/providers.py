@@ -53,6 +53,10 @@ class OpenAICompatProvider:
     def supports_vision(self) -> bool:
         return self.endpoint.supports_vision
 
+    @property
+    def supports_text(self) -> bool:
+        return self.endpoint.supports_text
+
     def complete_json(
         self, *, system: str, user: str, images: list[bytes] | None = None
     ) -> dict:
@@ -145,62 +149,83 @@ class OpenAICompatProvider:
 class FallbackProvider:
     """Zkusí poskytovatele po řadě; první úspěch vyhrává.
 
-    Pro vision přeskočí ty, co ho neumí. Když všichni selžou, propadne výjimka
-    posledního – pipeline ji zachytí a spadne na heuristiky.
+    Pro obrázky přeskočí ty, co je neumí, pro text ty, které jsou jen na obrázky.
+    Když všichni selžou, propadne výjimka posledního – pipeline ji zachytí
+    a spadne na heuristiky. Kdo selhal a někdo ho zastoupil, je ve ``failures``
+    – tichý přechod na (placenou) zálohu by si jinak nikdo nevšiml.
     """
 
     def __init__(self, providers: list[LLMProvider]):
         self.providers = providers
+        self.failures: list[str] = []
+
+    def _candidates(self, images: bool) -> list:
+        attribute = "supports_vision" if images else "supports_text"
+        return [p for p in self.providers if getattr(p, attribute, not images)]
 
     @property
     def supports_vision(self) -> bool:
-        return any(p.supports_vision for p in self.providers)
+        return bool(self._candidates(True))
+
+    @property
+    def supports_text(self) -> bool:
+        return bool(self._candidates(False))
 
     def complete_json(
         self, *, system: str, user: str, images: list[bytes] | None = None
     ) -> dict:
-        candidates = self.providers
-        if images:
-            candidates = [p for p in self.providers if p.supports_vision]
         last_error: Exception | None = None
-        for provider in candidates:
+        for provider in self._candidates(bool(images)):
             try:
                 return provider.complete_json(system=system, user=user, images=images)
             except Exception as exc:  # síť/timeout/parse – zkus dalšího
                 last_error = exc
+                note = _failure_note(provider, exc)
+                if note not in self.failures:
+                    self.failures.append(note)
         if last_error:
             raise last_error
         return {}
 
     @property
     def usage(self) -> dict:
-        """Součet tokenů přes poskytovatele, kteří je počítají (Claude)."""
+        """Součet tokenů přes poskytovatele, kteří je počítají (Claude, OpenAI)."""
         total: dict = {}
         for provider in self.providers:
             for key, value in (getattr(provider, "usage", None) or {}).items():
                 total[key] = total.get(key, 0) + value
         return total
 
-    def probe(self) -> str:
-        last_error: Exception | None = None
+    @property
+    def usage_by_model(self) -> dict:
+        total: dict = {}
         for provider in self.providers:
+            for model, usage in (getattr(provider, "usage_by_model", None) or {}).items():
+                mine = total.setdefault(model, {})
+                for key, value in usage.items():
+                    mine[key] = mine.get(key, 0) + value
+        return total
+
+    def probe(self) -> str:
+        return self._first("probe", self._candidates(False))
+
+    def probe_vision(self) -> str:
+        return self._first("probe_vision", self._candidates(True))
+
+    @staticmethod
+    def _first(method: str, candidates: list) -> str:
+        last_error: Exception | None = None
+        for provider in candidates:
             try:
-                return provider.probe()
+                return getattr(provider, method)()
             except Exception as exc:
                 last_error = exc
         if last_error:
             raise last_error
         return ""
 
-    def probe_vision(self) -> str:
-        last_error: Exception | None = None
-        for provider in self.providers:
-            if not getattr(provider, "supports_vision", False):
-                continue
-            try:
-                return provider.probe_vision()
-            except Exception as exc:
-                last_error = exc
-        if last_error:
-            raise last_error
-        return ""
+
+def _failure_note(provider, exc: Exception) -> str:
+    endpoint = getattr(provider, "endpoint", None)
+    model = getattr(endpoint, "model", "") or getattr(endpoint, "vision_model", "") or type(provider).__name__
+    return f"{model}: {str(exc)[:200] or type(exc).__name__}"

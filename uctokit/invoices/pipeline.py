@@ -29,6 +29,7 @@ from . import images as _images
 from . import ocr as _ocr
 from . import pdf_text as _pdf
 from . import qr as _qr
+from . import receipts as _receipts
 from . import validators as _V
 from . import vision as _vision
 from . import xlsx_text as _xlsx
@@ -79,6 +80,9 @@ class ExtractionConfig:
     known_suppliers: SupplierLookup | None = None
     # Chybí-li účet a doklad ho mít má, zeptat se vision modelu dvakrát.
     ask_missing_account: bool = False
+    # Fotky a skeny číst nejdřív pokynem pro účtenky (DPH, způsob platby, druh
+    # dokladu; v0.16.0, ``receipts.py``). Faktura na fotce jde dál jako dřív.
+    read_receipts: bool = False
 
 
 class _Context:
@@ -129,6 +133,39 @@ class _Context:
             vis = None
         self._vision = vis
         return vis, error
+
+
+    def read_receipt(self):
+        """Doklad z obrázku pokynem pro účtenky → ``(čtení | None, varování, chyba)``.
+
+        Nesedí-li čtení samo se sebou, přečte se snímek ještě jednou po částech
+        v plném rozlišení. Přečtená faktura poslouží dál jako vision čtení.
+        """
+        image = None
+        if self.document.looks_like_image:
+            rotation = self.ocr.pages[0].rotation if self.ocr is not None and self.ocr.pages else 0
+            image = _receipts.photo(self.document.content, rotation)
+        pictures, split = _receipts.whole(image) if image is not None else (self.images(), False)
+        if not pictures:
+            return None, [], ""
+        reading, error = self._call_receipt(pictures, split)
+        if reading is None:
+            return None, [], error
+        warnings: list[str] = []
+        if (reading.is_receipt and not split and image is not None
+                and _receipts.has_detail(image) and _receipts.problems(reading)):
+            detail, _ = self._call_receipt(_receipts.parts(image), True)
+            if detail is not None and detail.is_receipt:
+                reading, warnings = _receipts.combine(reading, detail)
+        self.vision_tried, self._vision = True, reading.invoice
+        if not any(f.is_present for _, f in reading.invoice.items()):
+            self._vision = None
+        return reading, warnings, ""
+
+    def _call_receipt(self, pictures, split):
+        return _vision.call_with_retry(
+            lambda: self.extractor.from_receipt_images(pictures, parts=split), self.extractor,
+            retries=self.config.vision_retries, delay=self.config.vision_retry_delay)
 
 
 def _is_pdf(document) -> bool:
@@ -313,8 +350,8 @@ def describe_llm_failure(extractor, exc: Exception) -> str:
     where = ""
     if endpoint is not None:
         model = getattr(endpoint, "model", "") or "?"
-        url = getattr(endpoint, "base_url", "") or (
-            "Claude API" if getattr(endpoint, "api", "") == "claude" else "?")
+        url = getattr(endpoint, "base_url", "") or {
+            "claude": "Claude API", "openai-cloud": "OpenAI API"}.get(getattr(endpoint, "api", ""), "?")
         where = f" ({model} na {url})"
     detail = str(exc).strip() or type(exc).__name__
     return f"{type(exc).__name__}{where}: {detail[:200]}"
@@ -395,6 +432,17 @@ def _from_pixels(document, layer_text, extractor, config, ctx, *, is_pdf) -> Ext
                                     max_pages=config.ocr_max_pages)
     ocr_text = ctx.ocr.text if ctx.ocr is not None else ""
 
+    if (config.read_receipts and config.enable_llm and ctx.vision_available
+            and hasattr(extractor, "from_receipt_images")):
+        reading, notes, error = ctx.read_receipt()
+        if reading is not None and reading.is_receipt and ctx.read_vision()[0] is not None:
+            return _from_receipt(reading, notes, layer_text, ocr_text, config)
+        if error:
+            # Vision model neodpovídá – druhý pokus by jen čekal na tutéž chybu.
+            ctx.vision_tried = True
+            warnings.append("Čtení fotky přes AI selhalo"
+                            + (" – použit jen OCR text. " if ocr_text.strip() else ". ") + error)
+
     if ocr_text.strip():
         result = _from_text(
             ocr_text, extractor, config,
@@ -441,6 +489,23 @@ def _from_pixels(document, layer_text, extractor, config, ctx, *, is_pdf) -> Ext
         overall_confidence=0.0,
         warnings=warnings + [hint],
         raw_text=layer_text or None,
+    )
+
+
+def _from_receipt(reading, notes, layer_text, ocr_text, config) -> ExtractionResult:
+    """Účtenka: platí čtení z obrázku, OCR text jen potvrzuje."""
+    own = config.own_identity
+    warnings = notes + _receipts.finish(reading, ocr_text, own.icos if own else ())
+    inv = reading.invoice
+    raw_text = "\n".join(t.strip() for t in (layer_text, ocr_text) if t and t.strip())
+    return ExtractionResult(
+        invoice=inv,
+        method="ocr+vision" if ocr_text.strip() else SOURCE_VISION,
+        overall_confidence=overall_confidence(inv),
+        warnings=warnings,
+        raw_text=raw_text or None,
+        notes={"receipt": {"kind": reading.kind, "payment_method": reading.payment_method,
+                           "description": reading.description}},
     )
 
 
@@ -569,9 +634,16 @@ def _finish(result: ExtractionResult, ctx) -> ExtractionResult:
 
     warnings += _check_vat(result)
 
-    usage = getattr(getattr(ctx.extractor, "provider", None), "usage", None)
+    provider = getattr(ctx.extractor, "provider", None)
+    usage = getattr(provider, "usage", None)
     if isinstance(usage, dict) and usage.get("calls"):
-        result.notes["llm_usage"] = dict(usage)      # co čtení stálo (tokeny; jen Claude)
+        result.notes["llm_usage"] = dict(usage)      # co čtení stálo (tokeny; Claude a OpenAI)
+        by_model = getattr(provider, "usage_by_model", None)
+        if isinstance(by_model, dict):
+            result.notes["llm_usage_by_model"] = {m: dict(u) for m, u in by_model.items()}
+    failures = getattr(provider, "failures", None)
+    if isinstance(failures, list) and failures:
+        result.notes["llm_failures"] = list(failures)   # kdo selhal (i když ho někdo zastoupil)
     result.notes["guards_applied"] = bool(own) or config.ask_missing_account
     result.notes["guard_warnings"] = guard_warnings
     result.notes["cleared"] = sorted(before - {n for n, f in inv.items() if f.is_present})
