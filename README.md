@@ -16,6 +16,13 @@ v libovolné aplikaci.
   zveřejněné bankovní účty) a VIES (platnost DIČ v EU + komu patří, tedy
   jediné ověření zahraničního dodavatele, který IČO nemá).
 
+## AI: OpenAI rozhraní nebo přímo Claude (v0.15.0)
+
+`LLMEndpoint(api="openai")` (výchozí) mluví `/chat/completions` – SGLang, Ollama, vLLM, cloud.
+`LLMEndpoint(api="claude", base_url="", model="claude-haiku-5-5", api_key=…)` volá přímo
+Claude API: výstup hlídá schéma, obrázky čte tentýž model (nebo `vision_model`), `effort`
+řídí přemýšlení. Spotřebu tokenů za doklad vrací `result.notes["llm_usage"]`.
+
 ## Vytěžování skenů a fotek (v0.13.0, v0.14.0)
 
 Logika, kterou si dřív každá aplikace držela sama (HUB `extraction.py`/`risk.py`,

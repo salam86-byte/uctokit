@@ -21,7 +21,7 @@ BASE_VISION_CONFIDENCE = 0.65
 
 @dataclass(frozen=True)
 class LLMEndpoint:
-    """Jeden OpenAI-kompatibilní endpoint (lokální i cloud)."""
+    """Jeden endpoint: OpenAI-kompatibilní (lokální i cloud), nebo přímo Claude."""
 
     base_url: str          # URL textového modelu, např. http://sglang:30000/v1
     model: str             # název textového modelu (Qwen…)
@@ -30,10 +30,13 @@ class LLMEndpoint:
     vision_base_url: str = ""  # URL vision modelu; prázdné = stejná jako base_url
     timeout: int = 60
     disable_thinking: bool = False  # u „thinking" modelů (Qwen3) vypne reasoning
+    # "openai" = /chat/completions, "claude" = Claude API (base_url pak může být prázdná)
+    api: str = "openai"
+    effort: str = ""       # jen Claude: low | medium | high…; prázdné = podle disable_thinking
 
     @property
     def supports_vision(self) -> bool:
-        return bool(self.vision_model)
+        return bool(self.vision_model) or self.api == "claude"
 
     @property
     def vision_url(self) -> str:
@@ -134,9 +137,15 @@ def build_provider(config: LLMConfig | None) -> LLMProvider | None:
     """Sestaví (fallback) providera z konfigurace, nebo ``None`` když je vypnutá."""
     if not config or not config.enabled:
         return None
+    from .claude import ClaudeProvider
     from .providers import FallbackProvider, OpenAICompatProvider
 
-    providers = [OpenAICompatProvider(e) for e in config.endpoints]
+    kinds = {"openai": OpenAICompatProvider, "claude": ClaudeProvider}
+    providers = []
+    for endpoint in config.endpoints:
+        if endpoint.api not in kinds:
+            raise ValueError(f"Neznámé rozhraní AI: {endpoint.api}")
+        providers.append(kinds[endpoint.api](endpoint))
     if len(providers) == 1:
         return providers[0]
     return FallbackProvider(providers)

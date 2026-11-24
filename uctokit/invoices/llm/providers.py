@@ -172,6 +172,15 @@ class FallbackProvider:
             raise last_error
         return {}
 
+    @property
+    def usage(self) -> dict:
+        """Součet tokenů přes poskytovatele, kteří je počítají (Claude)."""
+        total: dict = {}
+        for provider in self.providers:
+            for key, value in (getattr(provider, "usage", None) or {}).items():
+                total[key] = total.get(key, 0) + value
+        return total
+
     def probe(self) -> str:
         last_error: Exception | None = None
         for provider in self.providers:

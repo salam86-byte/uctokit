@@ -313,7 +313,8 @@ def describe_llm_failure(extractor, exc: Exception) -> str:
     where = ""
     if endpoint is not None:
         model = getattr(endpoint, "model", "") or "?"
-        url = getattr(endpoint, "base_url", "") or "?"
+        url = getattr(endpoint, "base_url", "") or (
+            "Claude API" if getattr(endpoint, "api", "") == "claude" else "?")
         where = f" ({model} na {url})"
     detail = str(exc).strip() or type(exc).__name__
     return f"{type(exc).__name__}{where}: {detail[:200]}"
@@ -568,6 +569,9 @@ def _finish(result: ExtractionResult, ctx) -> ExtractionResult:
 
     warnings += _check_vat(result)
 
+    usage = getattr(getattr(ctx.extractor, "provider", None), "usage", None)
+    if isinstance(usage, dict) and usage.get("calls"):
+        result.notes["llm_usage"] = dict(usage)      # co čtení stálo (tokeny; jen Claude)
     result.notes["guards_applied"] = bool(own) or config.ask_missing_account
     result.notes["guard_warnings"] = guard_warnings
     result.notes["cleared"] = sorted(before - {n for n, f in inv.items() if f.is_present})
