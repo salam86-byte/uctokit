@@ -41,6 +41,16 @@ co se koupilo a druh dokladu (účtenka / faktura / útržek z terminálu) –
 když něco nesedí, přečte snímek znovu po částech v plném rozlišení. Dlouhá účtenka se
 dělí rovnou. Faktura na fotce jde původní cestou.
 
+## Zahraniční faktury (v0.17.0)
+
+Polská, německá, rakouská, slovenská nebo anglická faktura se přečte i bez AI
+(`foreign.py`): DIČ s popiskem NIP / USt-IdNr. / UID / IČ DPH / VAT (kontrolní číslice
+PL, DE, SK, AT; NIP bez „PL“ se doplní), data a částka s cizími popisky, IBAN jiné země.
+Doklad s platným IČO tuzemského dodavatele se čte přesně jako dřív. **Měna se nehádá**
+(`currency.py`) – bere se z dokladu, u zahraničního bez značky zůstane prázdná. Sazby DPH
+jsou ty, které na zahraničním dokladu stojí. Model dostane, kdo je odběratel
+(`ExtractionConfig.own_identity`), a paměť dodavatelů se ptá i podle DIČ.
+
 ## Vytěžování skenů a fotek (v0.13.0, v0.14.0)
 
 Logika, kterou si dřív každá aplikace držela sama (HUB `extraction.py`/`risk.py`,

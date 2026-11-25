@@ -190,7 +190,14 @@ class ExtractedInvoice:
     # nepozná a doklad se hodnotí jako tuzemský.
     @property
     def foreign_supplier(self) -> bool:
-        return dic_country(self.supplier_dic.value) not in ("", "CZ")
+        country = dic_country(self.supplier_dic.value)
+        if country:
+            return country != "CZ"
+        # Bez DIČ (v0.17.0): zahraniční IBAN a žádné IČO. Britská nebo švýcarská
+        # firma DIČ pro EU nemá a česká má na faktuře vždycky IČO.
+        iban = str(self.supplier_iban.value or "")[:2].upper()
+        return (iban.isalpha() and len(iban) == 2 and iban != "CZ"
+                and not self.supplier_ico.is_present)
 
     def items(self):
         """Iteruje ``(název_pole, Field)`` v kanonickém pořadí."""

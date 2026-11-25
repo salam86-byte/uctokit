@@ -24,6 +24,7 @@ from decimal import Decimal
 from typing import Callable
 
 from . import einvoice as _einvoice
+from . import foreign as _foreign
 from . import guards as _guards
 from . import images as _images
 from . import ocr as _ocr
@@ -380,6 +381,7 @@ def _from_text(
     merged, merge_warnings = _merge(llm_inv, heur, text=raw_text or "")
     warnings.extend(merge_warnings)
     _apply_prepaid(merged, raw_text or "")
+    warnings.extend(_foreign.finish(merged, raw_text or "", own.icos if own else ()))
     if (not merged.supplier_account.is_present and not merged.supplier_iban.is_present
             and looks_like_cash_receipt(raw_text or "")):
         merged.payment_in_cash = True
@@ -611,6 +613,9 @@ def _finish(result: ExtractionResult, ctx) -> ExtractionResult:
         guard_warnings += _guards.clear_own_details(inv, own)
 
     guard_warnings += _guards.drop_invented_account(inv)
+    # I po čtení z obrázku a po výmazu našeho DIČ: kdo je zahraniční dodavatel.
+    guard_warnings += [w for w in _foreign.finish(inv, result.raw_text or "", own.icos if own else ())
+                       if w not in result.warnings]
 
     if config.ask_missing_account and ctx.vision_available and _guards.should_ask_account(result):
         images = ctx.images()
@@ -667,7 +672,8 @@ def _check_vat(result: ExtractionResult) -> list[str]:
         return []
     total = inv.total_amount.value if inv.total_amount.is_present else None
     deposit = inv.amount_due is not None and total is not None and inv.amount_due != total
-    issues = check_vat(inv.vat_breakdown, total, lines_total=inv.lines_total, deposit=deposit)
+    issues = check_vat(inv.vat_breakdown, total, lines_total=inv.lines_total, deposit=deposit,
+                       currency=str(inv.currency.value or "CZK"))
     result.notes["vat_check"] = {
         "breakdown": [[None if l.rate is None else str(l.rate), str(l.base), str(l.vat), l.source]
                       for l in inv.vat_breakdown],
@@ -799,4 +805,4 @@ def _resolve_llm(config: ExtractionConfig, override):
     if not config.enable_llm:
         return None
     provider = build_provider(config.llm)
-    return LLMInvoiceExtractor(provider) if provider else None
+    return LLMInvoiceExtractor(provider, config.own_identity) if provider else None

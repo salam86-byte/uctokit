@@ -23,7 +23,8 @@ FIELD_KEYS: tuple[str, ...] = (
 )
 
 SYSTEM_PROMPT = (
-    "Jsi extraktor údajů z českých přijatých faktur. Ze vstupu vytěž údaje "
+    "Jsi extraktor údajů z přijatých faktur – většinou českých, ale i slovenských, "
+    "polských, německých a anglických. Ze vstupu vytěž údaje "
     "DODAVATELE (ne odběratele) a vrať POUZE jeden JSON objekt, nic dalšího.\n"
     "Pole a formáty (co nevíš, dej null):\n"
     "- supplier_name: jen NÁZEV dodavatele bez adresy – nedávej do něj ulici, "
@@ -36,29 +37,34 @@ SYSTEM_PROMPT = (
     "- supplier_dic: DIČ DODAVATELE (ne odběratele) — kód země a číslo, "
     "např. CZ25194798. Na dokladu jsou DIČ zpravidla dvě, vezmi to ze stejného "
     "bloku jako IČO dodavatele; slovenský dodavatel ho má u popisku 'IČ DPH', "
-    "zahraniční u 'VAT'. U zahraničního dodavatele je tohle jediný "
-    "identifikátor, který má. Když doklad DIČ neuvádí, dej null\n"
+    "polský u 'NIP', německý u 'USt-IdNr.', rakouský u 'UID', jiný u 'VAT'. "
+    "Stojí-li na dokladu bez kódu země (polské NIP 10 číslic, slovenské DIČ), "
+    "doplň kód podle země dodavatele (PL…, SK…). U zahraničního dodavatele je "
+    "tohle jediný identifikátor, který má. Když doklad DIČ neuvádí, dej null\n"
     "- supplier_iban: IBAN účtu dodavatele bez mezer, nebo null\n"
     "- supplier_account: číslo účtu ve tvaru cislo/kodbanky, nebo null\n"
     "- total_amount: celková částka k úhradě jako číslo s desetinnou tečkou "
     "(např. 13000.00), bez měny a mezer\n"
-    "- currency: měna, třípísmenný kód (např. CZK)\n"
+    "- currency: měna částky k úhradě, třípísmenný kód (CZK, EUR, PLN…) – podle toho, "
+    "co stojí u částky, ne podle země dodavatele; přepočet na jinou měnu nech být\n"
     "- variable_symbol: variabilní symbol, jen číslice\n"
     "- invoice_number: číslo faktury (řetězec)\n"
     "- issue_date: datum vystavení ve formátu YYYY-MM-DD\n"
     "- taxable_date: datum uskutečnění zdanitelného plnění ve formátu "
     "YYYY-MM-DD. Je to SAMOSTATNÝ řádek dokladu s vlastním popiskem: DUZP, "
-    "„Datum zdanitelného plnění“, „Datum uskutečnění plnění“, „Datum UZP“ "
-    "nebo zkráceně („Datum usk. zd. plnění“) – popisek bývá i oříznutý nebo "
+    "„Datum zdanitelného plnění“, „Datum uskutečnění plnění“, „Datum UZP“, "
+    "v cizině „Data sprzedaży“, „Leistungsdatum“, „Lieferdatum“, „Dátum dodania“, "
+    "„Date of supply“, nebo zkráceně („Datum usk. zd. plnění“) – popisek bývá i oříznutý nebo "
     "bez diakritiky. "
     "Vezmi datum z TOHOTO řádku, nikdy ne z řádku „Datum vystavení“; ta dvě "
     "data se běžně liší (u služeb bývá DUZP poslední den měsíce, za který se "
     "fakturuje). Když doklad takový řádek nemá, dej null\n"
     "- due_date: datum splatnosti ve formátu YYYY-MM-DD\n"
     "Text z PDF může mít promíchané levé a pravé sloupce. Vždy rozliš "
-    "sekci Dodavatel od Odběratel/Plátce a neber údaje našeho klubu z odběratele. "
+    "sekci Dodavatel (Sprzedawca, Verkäufer, Seller) od Odběratel/Plátce (Nabywca, "
+    "Kunde, Buyer, Bill to) a neber údaje odběratele. "
     "Dodavatel je ta strana, na jejíž bankovní účet se platí (peníze jdou jemu); "
-    "odběratel/plátce je náš klub – jeho název, IČO ani adresu nikam nedávej. "
+    "odběratel/plátce jsme my – jeho název, IČO, DIČ ani adresu nikam nedávej. "
     # KB SmartPay / Worldline (v0.8.1): odběratel má adresu velkým nahoře
     # a jeho IČO/DIČ stojí u čísla faktury s popiskem „zákazníka";
     # dodavatel je jen v patičce malým písmem a v hlavičce má LOGO.
@@ -88,10 +94,22 @@ VISION_USER = (
 )
 
 
-def build_user_text(text: str, *, max_chars: int = 12000) -> str:
-    """Sestaví uživatelskou zprávu z textu faktury (ořízne přebytek)."""
+def build_user_text(text: str, *, max_chars: int = 12000, buyer: str = "") -> str:
+    """Sestaví uživatelskou zprávu z textu faktury (ořízne přebytek).
+
+    ``buyer``: věta, kdo je odběratel (:func:`buyer_note`) – patří sem, ne do
+    pokynu, ten je pro všechny stejný.
+    """
     snippet = (text or "")[:max_chars]
-    return _USER_TEXT_TEMPLATE.format(text=snippet)
+    return buyer + _USER_TEXT_TEMPLATE.format(text=snippet)
+
+
+def buyer_note(own) -> str:
+    """Kdo jsme „my“ (v0.17.0): bez toho model hádá, která firma je odběratel."""
+    if not own:
+        return ""
+    who = [*own.names, *(f"IČO {ico}" for ico in sorted(own.icos))][:8]
+    return f"Odběratel (my, ne dodavatel): {', '.join(who)}.\n" if who else ""
 
 
 # Schéma odpovědi pro přímá napojení (Claude, OpenAI). Částka jako text („13000.00“),

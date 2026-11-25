@@ -20,6 +20,13 @@ from decimal import Decimal, ROUND_HALF_UP
 # Sazby DPH, které se na tuzemských dokladech vyskytují (i historické 15/10).
 VAT_RATES = (Decimal(21), Decimal(12), Decimal(15), Decimal(10))
 
+# Sazby v jiných zemích EU (v0.17.0). Berou se jen ty, které na dokladu opravdu
+# stojí, a jen u dokladu, který není tuzemský – na českém je „5 %“ sleva.
+EU_VAT_RATES = frozenset(Decimal(r) for r in (
+    "27", "25.5", "25", "24", "23", "22", "21", "20", "19", "18", "17", "16", "15", "14", "13.5", "13",
+    "12", "11", "10", "9.5", "9", "8", "7", "6", "5.5", "5", "4.8", "4", "3", "2.1"))
+_PERCENT = re.compile(r"(?<![\d.,])(\d{1,2}(?:[.,]\d)?)\s*%")
+
 _AMOUNT = re.compile(r"(?<![\d.,])-?(?:\d{1,3}(?:[   .]\d{3})+|\d+)[.,]\d{2}(?![\d])")
 _CENT = Decimal("0.01")
 
@@ -46,14 +53,25 @@ def _vat(base: Decimal, rate: Decimal) -> Decimal:
     return (base * rate / 100).quantize(_CENT, rounding=ROUND_HALF_UP)
 
 
+def vat_rates(text: str) -> tuple:
+    """Sazby, které na dokladu přicházejí v úvahu."""
+    from .foreign import is_foreign_text
+
+    if not is_foreign_text(text):
+        return VAT_RATES
+    printed = {Decimal(p.replace(",", ".")) for p in _PERCENT.findall(text or "")}
+    return tuple(sorted(printed & EU_VAT_RATES, reverse=True)) or VAT_RATES
+
+
 def _breakdowns(text: str) -> dict[Decimal, list[tuple]]:
     """{celkem: [(sazba, základ, daň), …]} pro součty, které v textu stojí."""
     amounts = amounts_in_text(text)
     if len(amounts) < 3:
         return {}
     pairs = []  # (sazba, základ, daň)
+    rates = vat_rates(text)
     for base in amounts:
-        for rate in VAT_RATES:
+        for rate in rates:
             vat = _vat(base, rate)
             if vat <= 0:
                 continue
@@ -173,13 +191,15 @@ def _rate_label(rate) -> str:
     return f"{Decimal(rate).normalize():f} %".replace(".", ",")
 
 
-def check_vat(breakdown, total=None, *, lines_total=None, deposit: bool = False) -> list:
+def check_vat(breakdown, total=None, *, lines_total=None, deposit: bool = False,
+              currency: str = "CZK") -> list:
     """Sedí rozpis DPH sám se sebou, s částkou a s řádky? Vrací :class:`VatIssue`.
 
     Varování, ne zákaz: záloha (``deposit``) a zaokrouhlení legitimně
     nesedí, proto se součet s částkou u dokladu s odečtenou zálohou
     nekontroluje a zaokrouhlení má toleranci.
     """
+    unit = "Kč" if (currency or "CZK") == "CZK" else currency
     issues = []
     lines = [l for l in breakdown or () if l is not None]
     if not lines:
@@ -191,7 +211,7 @@ def check_vat(breakdown, total=None, *, lines_total=None, deposit: bool = False)
         diff = abs(expected - line.vat)
         if diff > VAT_TOLERANCE:
             issues.append(VatIssue("dph", diff, (
-                f"DPH nesedí o {czk(diff)} Kč: sazba {_rate_label(line.rate)}, základ "
+                f"DPH nesedí o {czk(diff)} {unit}: sazba {_rate_label(line.rate)}, základ "
                 f"{czk(line.base)} → DPH má být {czk(expected)}, na dokladu {czk(line.vat)}.")))
     base_sum = sum((l.base for l in lines), Decimal("0"))
     gross = base_sum + sum((l.vat for l in lines), Decimal("0"))
@@ -201,12 +221,12 @@ def check_vat(breakdown, total=None, *, lines_total=None, deposit: bool = False)
         rounded = total == total.to_integral_value()
         if diff > (ROUNDED_SUM_TOLERANCE if rounded else SUM_TOLERANCE):
             issues.append(VatIssue("soucet", diff, (
-                f"DPH nesedí o {czk(diff)} Kč: základ + DPH = {czk(gross)}, "
+                f"DPH nesedí o {czk(diff)} {unit}: základ + DPH = {czk(gross)}, "
                 f"celková částka dokladu {czk(total)}.")))
     if lines_total is not None:
         diff = abs(Decimal(lines_total) - base_sum)
         if diff > LINES_TOLERANCE:
             issues.append(VatIssue("radky", diff, (
                 f"Součet řádků bez DPH ({czk(lines_total)}) nesedí se základem daně "
-                f"({czk(base_sum)}) – rozdíl {czk(diff)} Kč.")))
+                f"({czk(base_sum)}) – rozdíl {czk(diff)} {unit}.")))
     return issues

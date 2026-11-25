@@ -19,6 +19,7 @@ from .prompts import (
     SYSTEM_PROMPT,
     VISION_USER,
     build_user_text,
+    buyer_note,
 )
 
 # Hrubá důvěra podle cesty (finální doladí validátory ve scoring.rescore).
@@ -134,8 +135,9 @@ def _payload_to_invoice(payload: dict, source: str, base: float) -> ExtractedInv
 class LLMInvoiceExtractor:
     """Obalí :class:`LLMProvider` a vrací :class:`ExtractedInvoice`."""
 
-    def __init__(self, provider: LLMProvider):
+    def __init__(self, provider: LLMProvider, own=None):
         self.provider = provider
+        self.buyer = buyer_note(own)        # own = OwnIdentity odběratele
 
     @property
     def supports_vision(self) -> bool:
@@ -143,13 +145,13 @@ class LLMInvoiceExtractor:
 
     def from_text(self, text: str) -> ExtractedInvoice:
         payload = self.provider.complete_json(
-            system=SYSTEM_PROMPT, user=build_user_text(text)
+            system=SYSTEM_PROMPT, user=build_user_text(text, buyer=self.buyer)
         )
         return _payload_to_invoice(payload, SOURCE_LLM, BASE_TEXT_CONFIDENCE)
 
     def from_images(self, images: list[bytes]) -> ExtractedInvoice:
         payload = self.provider.complete_json(
-            system=SYSTEM_PROMPT, user=VISION_USER, images=images
+            system=SYSTEM_PROMPT, user=self.buyer + VISION_USER, images=images
         )
         return _payload_to_invoice(payload, SOURCE_VISION, BASE_VISION_CONFIDENCE)
 
@@ -161,7 +163,7 @@ class LLMInvoiceExtractor:
         from ..receipts import reading_from_payload
 
         payload = self.provider.complete_json(
-            system=RECEIPT_SYSTEM, user=RECEIPT_USER_PARTS if parts else RECEIPT_USER, images=images)
+            system=RECEIPT_SYSTEM, user=self.buyer + (RECEIPT_USER_PARTS if parts else RECEIPT_USER), images=images)
         return reading_from_payload(
             payload, _payload_to_invoice(payload, SOURCE_VISION, BASE_VISION_CONFIDENCE))
 

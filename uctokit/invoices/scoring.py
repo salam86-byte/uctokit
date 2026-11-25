@@ -35,8 +35,12 @@ def mentions_tax_point(raw_text: str) -> bool:
     v dokladu není o plnění ani slovo, nemohl z něj model žádné DUZP
     přečíst — ať už napíše cokoli.
     """
-    norm = strip_diacritics(raw_text or "").lower()
-    return any(marker in "".join(norm.split()) for marker in _TAX_POINT_MARKERS)
+    from .foreign import TAX_POINT_LABELS
+
+    norm = "".join(strip_diacritics(raw_text or "").lower().replace("ł", "l").split())
+    return (any(marker in norm for marker in _TAX_POINT_MARKERS)
+            # Zahraniční popisky (v0.17.0): „Data sprzedaży“, „Leistungsdatum“…
+            or any("".join(label.split()) in norm for label in TAX_POINT_LABELS))
 
 
 def _clamp(x: float) -> float:

@@ -11,6 +11,7 @@ import re
 import unicodedata
 
 from . import validators as V
+from .currency import currency_from_text
 from .types import Field, ExtractedInvoice, SOURCE_HEURISTIC
 
 BASE_CONFIDENCE = 0.5
@@ -280,8 +281,14 @@ def extract_from_text(text: str, source: str = SOURCE_HEURISTIC, *,
         if status == "rozpor":
             inv.total_amount = _field(podle_rekapitulace, raw=str(podle_rekapitulace))
 
-    if inv.total_amount.is_present and not inv.currency.is_present:
-        inv.currency = _field("CZK")
+    # Zahraniční doklad (v0.17.0): doplní, co český čtenář nepřečetl, a měnu
+    # u něj nehádá. Měna se bere z dokladu; jen tuzemský beze značky je v Kč.
+    from .foreign import complete_heuristics
+
+    if not complete_heuristics(inv, text, own_icos=own_icos, own_names=own_names, field=_field) \
+            and inv.total_amount.is_present:
+        currency = currency_from_text(text, _total_lines(text, inv.total_amount.value))
+        inv.currency = _field(currency) if currency else Field()
 
     # Přeznačit původ (např. při OCR) a případně snížit důvěru.
     if source != SOURCE_HEURISTIC:
@@ -461,6 +468,13 @@ _TOTAL_LABELS = (
 )
 _TOTAL_VALUE_RE = re.compile(
     r"(?<![\d,.])((?:\d{1,3}(?:[ \u00a0.]\d{3})+|\d+)[.,]\d{2})(?![\d])")
+
+
+def _total_lines(text: str, total) -> list[str]:
+    """Řádky s popiskem celku, na kterých stojí vytěžená částka (kvůli měně)."""
+    labels = re.compile("|".join(_TOTAL_LABELS), re.IGNORECASE)
+    return [line for line in (text or "").split("\n")
+            if labels.search(line) and total in _line_amounts(labels, line)]
 
 
 def _keyed_total(text: str) -> str | None:

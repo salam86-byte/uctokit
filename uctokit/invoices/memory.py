@@ -38,6 +38,7 @@ class KnownSupplier:
 
 
 # lookup(ico, account_key) -> KnownSupplier | None. Jedno z nich může být "".
+# U zahraničního dodavatele přijde místo IČO jeho DIČ („PL1111111111“).
 SupplierLookup = Callable[[str, str], "KnownSupplier | None"]
 
 
@@ -50,6 +51,12 @@ def find_known(inv: ExtractedInvoice, lookup: SupplierLookup) -> KnownSupplier |
     ico = V.normalize_ico(str(inv.supplier_ico.value)) if inv.supplier_ico.is_present else ""
     if ico and V.valid_ico(ico):
         known = lookup(ico, "")
+        if known is not None:
+            return known
+    # Zahraniční dodavatel IČO nemá – pozná se podle DIČ (v0.17.0).
+    dic = _norm_dic(inv.supplier_dic.value)
+    if inv.foreign_supplier and dic:
+        known = lookup(dic, "")
         if known is not None:
             return known
     for name in ("supplier_account", "supplier_iban"):

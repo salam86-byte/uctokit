@@ -176,6 +176,12 @@ def other_supplier_ico(text: str, own: OwnIdentity) -> str:
     return ""
 
 
+def _labeled(text: str) -> list[str]:
+    from .heuristics import labeled_icos
+
+    return labeled_icos(text or "")
+
+
 def take_supplier_from(inv, other, own: OwnIdentity) -> bool:
     """Převezme dodavatele z jiného čtení (obrázku) — jen jiného než nás
     a s platným IČO. Zbytek identity z textu patřil odběrateli: pryč s ním."""
@@ -212,6 +218,21 @@ def fix_own_identity(result, own: OwnIdentity, *, read_images=None,
         return [], False
 
     other = other_supplier_ico(result.raw_text or "", own)
+    from .foreign import foreign_supplier_name, supplier_vat_id
+
+    # Zahraniční dodavatel (v0.17.0): DIČ s popiskem je jistější než osm číslic,
+    # které jen shodou náhod projdou kontrolou IČO (telefon, REGON, objednávka).
+    vat_id = supplier_vat_id(result.raw_text or "", own.icos)
+    if vat_id and (not other or other not in _labeled(result.raw_text)):
+        name = foreign_supplier_name(result.raw_text or "", own.names)
+        inv.supplier_ico = Field()
+        inv.supplier_dic = Field(vat_id, 0.6, "heuristic", vat_id)
+        if own.is_own_name(_value(inv, "supplier_name")):
+            inv.supplier_name = Field(name, 0.5, "heuristic", name) if name else Field()
+        return [
+            f"Jako dodavatel vyšla vaše vlastní firma (odběratel) – opraveno na zahraničního "
+            f"dodavatele s DIČ {vat_id}. Zkontrolujte."
+        ], False
     if other:
         name = ""
         if name_lookup is not None:
