@@ -183,3 +183,60 @@ class PictureTests(unittest.TestCase):
         self.assertEqual(max(Image.open(io.BytesIO(pictures[0])).size), receipts.WHOLE_MAX_SIDE)
         _, prov = read({**GOOD, "total_amount": None}, document=photo((600, 800)))
         self.assertEqual(len(prov.calls), 1)
+
+
+class MorePhotosTests(unittest.TestCase):
+    """Dlouhá účtenka na víc fotkách (v0.18.0): čte se najednou, OCR ze všech."""
+
+    def run_with(self, *more, answer=GOOD, **config):
+        from uctokit.invoices.ocr import OcrPage, OcrResult
+
+        prov = Provider(answer)
+        texts = iter(["Benzina s.r.o.\nNatural 95", "CELKEM 1500,00", "", "", "", "", ""])
+        with mock.patch("uctokit.invoices.ocr.ocr_document",
+                        side_effect=lambda *a, **k: OcrResult(pages=[OcrPage(next(texts), None, 60, 5)])):
+            result = extract(photo(), ExtractionConfig(read_receipts=True, vision_retry_delay=0, **config),
+                             llm=LLMInvoiceExtractor(prov), more_pages=more)
+        return result, prov
+
+    def test_all_photos_are_read_together(self):
+        result, prov = self.run_with(photo(name="2.jpg"))
+        self.assertEqual(prov.calls, [(RECEIPT_SYSTEM, 2)])
+        self.assertIn("CELKEM 1500,00", result.raw_text)
+        self.assertEqual(result.notes["pages"], 2)
+        self.assertEqual(result.invoice.total_amount.value, Decimal("1500.00"))
+
+    def test_parts_prompt_is_used(self):
+        from uctokit.invoices.llm.prompts import RECEIPT_USER_PARTS
+
+        prov = Provider(GOOD)
+        users = []
+        original = prov.complete_json
+        prov.complete_json = lambda **kw: users.append(kw["user"]) or original(**kw)
+        with mock.patch("uctokit.invoices.ocr.ocr_document", return_value=__import__(
+                "uctokit.invoices.ocr", fromlist=["OcrResult"]).OcrResult()):
+            extract(photo(), ExtractionConfig(read_receipts=True, vision_retry_delay=0),
+                    llm=LLMInvoiceExtractor(prov), more_pages=[photo(name="2.jpg")])
+        self.assertEqual(users, [RECEIPT_USER_PARTS])
+
+    def test_at_most_six_photos(self):
+        result, prov = self.run_with(*[photo(name=f"{i}.jpg") for i in range(8)])
+        self.assertEqual(result.notes["pages"], 6)
+
+    def test_invoice_photos_go_to_vision_together(self):
+        answer = {**GOOD, "document_kind": "invoice", "due_date": TODAY.isoformat()}
+        result, prov = self.run_with(photo(name="2.jpg"), answer=answer)
+        # Faktura na fotkách: přečetlo ji už čtení všech fotek, další dotaz s obrázky není.
+        self.assertEqual(prov.calls[0], (RECEIPT_SYSTEM, 2))
+        self.assertEqual([n for _, n in prov.calls[1:]], [0] * (len(prov.calls) - 1))
+
+    def test_more_pages_need_a_photo(self):
+        from uctokit.invoices.pipeline import _Context
+
+        pdf = SourceDocument(content=b"%PDF-1.4", filename="a.pdf")
+        self.assertEqual(_Context(pdf, ExtractionConfig(), None, [photo()]).more_pages, [])
+
+    def test_without_more_pages_nothing_changes(self):
+        result, prov = self.run_with()
+        self.assertEqual(prov.calls, [(RECEIPT_SYSTEM, 1)])
+        self.assertNotIn("pages", result.notes)

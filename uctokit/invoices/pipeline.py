@@ -86,13 +86,22 @@ class ExtractionConfig:
     read_receipts: bool = False
 
 
+# Nejvýš kolik obrázků jednoho dokladu dostane AI (hlavní fotka + další strany).
+MAX_PHOTOS = 6
+
+
 class _Context:
     """Co se během jednoho vytěžení spočítá jednou a sdílí: OCR, obrázky."""
 
-    def __init__(self, document, config, extractor):
+    def __init__(self, document, config, extractor, more_pages=()):
         self.document = document
         self.config = config
         self.extractor = extractor
+        # Další fotky téhož dokladu (dlouhá účtenka na víc snímků, v0.18.0). Jen
+        # u fotky; PDF má strany v sobě.
+        self.more_pages = [p for p in more_pages if p.looks_like_image][:MAX_PHOTOS - 1] \
+            if document.looks_like_image else []
+        self.more_ocr: list = []
         self.ocr: _ocr.OcrResult | None = None
         self._images: list[bytes] | None = None
         self._vision: ExtractedInvoice | None = None
@@ -110,8 +119,8 @@ class _Context:
             if self.ocr is not None and self.ocr.pages:
                 self._images = _ocr.page_images_for_vision(self.ocr, max_pages=max_pages)
             elif self.document.looks_like_image:
-                prepared = _images.prepare_photo(self.document.content)
-                self._images = [prepared or self.document.content]
+                self._images = [_images.prepare_photo(page.content) or page.content
+                                for page in [self.document, *self.more_pages]]
             elif _is_pdf(self.document):
                 self._images = _pdf.render_page_images(
                     self.document.content, max_pages=max_pages, include_last=True)
@@ -147,6 +156,15 @@ class _Context:
             rotation = self.ocr.pages[0].rotation if self.ocr is not None and self.ocr.pages else 0
             image = _receipts.photo(self.document.content, rotation)
         pictures, split = _receipts.whole(image) if image is not None else (self.images(), False)
+        if image is not None and self.more_pages:
+            # Víc fotek = části jednoho dokladu za sebou; čte se všechno najednou.
+            pictures, split = list(pictures), True
+            for page, ocr in zip(self.more_pages, self.more_ocr or [None] * len(self.more_pages)):
+                rotation = ocr.pages[0].rotation if ocr is not None and ocr.pages else 0
+                more = _receipts.photo(page.content, rotation)
+                if more is not None:
+                    pictures += _receipts.whole(more)[0]
+            pictures = pictures[:_receipts.MAX_PARTS * 2]
         if not pictures:
             return None, [], ""
         reading, error = self._call_receipt(pictures, split)
@@ -178,8 +196,13 @@ def extract(
     config: ExtractionConfig | None = None,
     *,
     llm: LLMInvoiceExtractor | None = None,
+    more_pages=(),
 ) -> ExtractionResult:
-    """Hlavní vstupní bod. Vždy vrátí :class:`ExtractionResult` (i prázdný)."""
+    """Hlavní vstupní bod. Vždy vrátí :class:`ExtractionResult` (i prázdný).
+
+    ``more_pages``: další fotky téhož dokladu (:class:`SourceDocument`), když je
+    dlouhá účtenka vyfocená na víc snímků. Bere se jen u fotky.
+    """
     config = config or ExtractionConfig()
     content = document.content or b""
 
@@ -215,7 +238,7 @@ def extract(
             embedded is not None and _structured_covers_invoice(embedded)):
         run_config = replace(config, enable_llm=False)
 
-    ctx = _Context(document, config, _resolve_llm(config, llm))
+    ctx = _Context(document, config, _resolve_llm(config, llm), more_pages)
     result = _run_ladder(document, run_config, ctx)
     if embedded is not None:
         result = _apply_structured(result, embedded, embedded_kind)
@@ -433,6 +456,10 @@ def _from_pixels(document, layer_text, extractor, config, ctx, *, is_pdf) -> Ext
         ctx.ocr = _ocr.ocr_document(document.content, is_pdf=is_pdf, lang=config.ocr_lang,
                                     max_pages=config.ocr_max_pages)
     ocr_text = ctx.ocr.text if ctx.ocr is not None else ""
+    if ctx.more_pages and config.enable_ocr:
+        ctx.more_ocr = [_ocr.ocr_document(page.content, is_pdf=False, lang=config.ocr_lang,
+                                          max_pages=1) for page in ctx.more_pages]
+        ocr_text = "\n".join(t for t in [ocr_text, *(o.text for o in ctx.more_ocr)] if t.strip())
 
     if (config.read_receipts and config.enable_llm and ctx.vision_available
             and hasattr(extractor, "from_receipt_images")):
@@ -639,6 +666,8 @@ def _finish(result: ExtractionResult, ctx) -> ExtractionResult:
 
     warnings += _check_vat(result)
 
+    if ctx.more_pages:
+        result.notes["pages"] = 1 + len(ctx.more_pages)
     provider = getattr(ctx.extractor, "provider", None)
     usage = getattr(provider, "usage", None)
     if isinstance(usage, dict) and usage.get("calls"):

@@ -182,8 +182,8 @@ RECEIPT_USER = (
     "Na obrázku je doklad. Přečti ho a vrať JSON s poli: " + ", ".join(RECEIPT_KEYS) + "."
 )
 RECEIPT_USER_PARTS = (
-    "Na obrázcích je JEDEN doklad rozdělený na části za sebou (překrývají se – "
-    "řádek na přechodu je týž, nepočítej ho dvakrát). Přečti ho celý a vrať JSON s poli: "
+    "Na obrázcích je JEDEN doklad rozdělený na části za sebou, shora dolů (můžou se "
+    "překrývat – řádek na přechodu je týž, nepočítej ho dvakrát). Přečti ho celý a vrať JSON s poli: "
     + ", ".join(RECEIPT_KEYS) + "."
 )
 

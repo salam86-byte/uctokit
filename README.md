@@ -41,6 +41,12 @@ co se koupilo a druh dokladu (účtenka / faktura / útržek z terminálu) –
 když něco nesedí, přečte snímek znovu po částech v plném rozlišení. Dlouhá účtenka se
 dělí rovnou. Faktura na fotce jde původní cestou.
 
+## Víc fotek jednoho dokladu (v0.18.0)
+
+`extract(doklad, config, more_pages=[…])`: dlouhá účtenka vyfocená na víc snímků se čte
+najednou jako části jednoho dokladu (OCR všech, AI vidí všechny, nejvýš 6 fotek).
+`result.notes["pages"]` řekne kolik. Bere se jen u fotky; PDF má strany v sobě.
+
 ## Zahraniční faktury (v0.17.0)
 
 Polská, německá, rakouská, slovenská nebo anglická faktura se přečte i bez AI
