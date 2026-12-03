@@ -138,6 +138,20 @@ class LLMInvoiceExtractor:
     def __init__(self, provider: LLMProvider, own=None):
         self.provider = provider
         self.buyer = buyer_note(own)        # own = OwnIdentity odběratele
+        # Co je to za dokument podle každého čtení (v0.19.0, ``kinds.classify``).
+        self.kinds: list[str] = []
+        # Komu je doklad vystavený, podle každého čtení (``buyer.find_buyer``).
+        self.buyers: list[tuple[str, str]] = []
+
+    def _note_kind(self, payload) -> None:
+        if not isinstance(payload, dict):
+            return
+        kind = str(payload.get("document_kind") or "").strip().lower()
+        if kind:
+            self.kinds.append(kind)
+        name, ico = (str(payload.get(k) or "").strip() for k in ("buyer_name", "buyer_ico"))
+        if name or ico:
+            self.buyers.append((name, ico))
 
     @property
     def supports_vision(self) -> bool:
@@ -147,12 +161,14 @@ class LLMInvoiceExtractor:
         payload = self.provider.complete_json(
             system=SYSTEM_PROMPT, user=build_user_text(text, buyer=self.buyer)
         )
+        self._note_kind(payload)
         return _payload_to_invoice(payload, SOURCE_LLM, BASE_TEXT_CONFIDENCE)
 
     def from_images(self, images: list[bytes]) -> ExtractedInvoice:
         payload = self.provider.complete_json(
             system=SYSTEM_PROMPT, user=self.buyer + VISION_USER, images=images
         )
+        self._note_kind(payload)
         return _payload_to_invoice(payload, SOURCE_VISION, BASE_VISION_CONFIDENCE)
 
     def from_receipt_images(self, images: list[bytes], *, parts: bool = False):
@@ -164,6 +180,7 @@ class LLMInvoiceExtractor:
 
         payload = self.provider.complete_json(
             system=RECEIPT_SYSTEM, user=self.buyer + (RECEIPT_USER_PARTS if parts else RECEIPT_USER), images=images)
+        self._note_kind(payload)
         return reading_from_payload(
             payload, _payload_to_invoice(payload, SOURCE_VISION, BASE_VISION_CONFIDENCE))
 

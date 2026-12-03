@@ -173,6 +173,16 @@ def parse_isdoc(content: bytes) -> ExtractedInvoice | None:
     # Platba v hotovosti: ISDOC PaymentMeansCode 10 (UN/CEFACT 4461 = „in cash").
     # Takový doklad nemá bankovní účet, VS ani splatnost – schválně, ne chybou.
     inv.payment_in_cash = (first("PaymentMeansCode") or "").strip() == "10"
+    customer = subtree("AccountingCustomerParty")
+    if customer is not None:
+        inv.buyer = (first("Name", customer) or "", first("ID", customer) or "")
+    # Druh dokladu (v0.19.0): přímý potomek kořene, ne typ přílohy hlouběji.
+    from .kinds import ISDOC_TYPES
+
+    for child in root:
+        if _localname(child.tag) == "DocumentType" and child.text:
+            inv.document_kind = ISDOC_TYPES.get(child.text.strip(), "")
+            break
     return inv
 
 

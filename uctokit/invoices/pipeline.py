@@ -32,6 +32,9 @@ from . import pdf_text as _pdf
 from . import qr as _qr
 from . import receipts as _receipts
 from . import validators as _V
+from . import buyer as _buyer
+from . import kinds as _kinds
+from . import reverse_charge as _reverse_charge
 from . import vision as _vision
 from . import xlsx_text as _xlsx
 from .guards import OwnIdentity
@@ -603,6 +606,10 @@ def _apply_structured(result: ExtractionResult, embedded: ExtractedInvoice,
         inv.vat_breakdown = list(embedded.vat_breakdown)
     if embedded.lines_total is not None:
         inv.lines_total = embedded.lines_total
+    if embedded.document_kind:
+        inv.document_kind = embedded.document_kind
+    if embedded.buyer:
+        inv.buyer = embedded.buyer
     base = result.method
     result.method = kind if not base else f"{kind}+{base}"
     result.overall_confidence = overall_confidence(inv)
@@ -665,6 +672,21 @@ def _finish(result: ExtractionResult, ctx) -> ExtractionResult:
             result.notes["known_fields"] = recon["known"]
 
     warnings += _check_vat(result)
+
+    # Co je to za dokument (v0.19.0): elektronická faktura, nadpis a AI.
+    result.notes["kind"] = _kinds.classify(
+        result.raw_text or "", ai=getattr(ctx.extractor, "kinds", None) or (),
+        structured=inv.document_kind, invoice=inv).as_dict()
+    # Je doklad na nás? (v0.19.0) – text, AI a e-faktura; co s tím, řekne aplikace.
+    buyer = _buyer.find_buyer(
+        result.raw_text or "", own,
+        ai=[*(getattr(ctx.extractor, "buyers", None) or ()), *([inv.buyer] if inv.buyer else [])],
+        supplier_ico=str(inv.supplier_ico.value or ""), supplier_name=str(inv.supplier_name.value or ""))
+    if buyer:
+        result.notes["buyer"] = buyer
+    # Stavební práce a přenesení daňové povinnosti (v0.19.0) – jen co říká text.
+    if result.raw_text:
+        result.notes["reverse_charge"] = _reverse_charge.detect(result.raw_text)
 
     if ctx.more_pages:
         result.notes["pages"] = 1 + len(ctx.more_pages)

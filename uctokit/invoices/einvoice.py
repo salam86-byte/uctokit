@@ -74,6 +74,9 @@ def parse_cii(content: bytes) -> ExtractedInvoice | None:
     inv = ExtractedInvoice()
     inv.invoice_number = _f(_text(root, "ExchangedDocument", "ID"))
     inv.issue_date = _f(_cii_date(_text(root, "ExchangedDocument", "IssueDateTime", "DateTimeString")))
+    from .kinds import CII_TYPES
+
+    inv.document_kind = CII_TYPES.get(_text(root, "ExchangedDocument", "TypeCode") or "", "")
     if seller is not None:
         inv.supplier_name = _f(_text(seller, "Name"))
         ico = _text(seller, "SpecifiedLegalOrganization", "ID")

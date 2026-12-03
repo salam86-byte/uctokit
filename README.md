@@ -41,6 +41,28 @@ co se koupilo a druh dokladu (účtenka / faktura / útržek z terminálu) –
 když něco nesedí, přečte snímek znovu po částech v plném rozlišení. Dlouhá účtenka se
 dělí rovnou. Faktura na fotce jde původní cestou.
 
+## Co je to za dokument (v0.19.0)
+
+`invoices.kinds` pozná, jestli je to faktura, zálohová faktura (proforma), daňový
+doklad k záloze, dobropis, dodací list, objednávka, nabídka, upomínka nebo účtenka.
+Rozhodují dva nezávislé hlasy – **nadpis** dokladu (i uprostřed slepených sloupců
+textu PDF, i rozepsaný „F A K T U R A“) a **AI**, která druh vrací při čtení
+(`document_kind`). ISDOC (`DocumentType`) a Factur-X (`TypeCode`) rozhodují samy.
+Odkaz „Dodací list: DL-15“ v hlavičce faktury nadpis není; první finanční nadpis
+má přednost (vyúčtovací faktura odečítá „Zálohovou fakturu č. 5“ až dole).
+Výsledek je v `result.notes["kind"]`: `kind`, `sure` (nadpis a AI se shodnou),
+`reason` česky pro člověka. Spor není nikdy „jistý“.
+
+`invoices.buyer` řekne, jestli je doklad **vystavený na nás**: naše IČO, DIČ nebo název
+v textu, odběratel podle AI (`buyer_name`, `buyer_ico`) a ISDOC `AccountingCustomerParty`.
+`result.notes["buyer"]["status"]`: `ours` / `other` (s názvem a IČO) / `missing`. Co s tím
+(varování, limit zjednodušeného dokladu), rozhoduje aplikace.
+
+`invoices.reverse_charge.detect(text)` řekne, jestli doklad sám uvádí **přenesení daňové
+povinnosti** (`stated`) a jestli jde o **stavební práce** (`construction`: kód CZ-CPA 41–43
+nebo druh prací). Je v `result.notes["reverse_charge"]`. `registry.mfcr` nově rozliší jistou
+odpověď „není plátce“ (`not_registered`) od výpadku sítě.
+
 ## Víc fotek jednoho dokladu (v0.18.0)
 
 `extract(doklad, config, more_pages=[…])`: dlouhá účtenka vyfocená na víc snímků se čte

@@ -33,7 +33,9 @@ class MfcrTests(unittest.TestCase):
 
     def test_not_found(self):
         resp = RESP.replace('nespolehlivyPlatce="NE"', 'nespolehlivyPlatce="NENALEZEN"')
-        self.assertFalse(check_unreliable_vat("CZ99999999", fetch=lambda body: (200, resp)).found)
+        result = check_unreliable_vat("CZ99999999", fetch=lambda body: (200, resp))
+        self.assertFalse(result.found)
+        self.assertTrue(result.not_registered)      # jistá odpověď „není plátce“
 
     def test_normalize_strips_leading_zeros(self):
         self.assertEqual(normalize_account("027-01111111111/0100"), "27-1111111111/0100")
@@ -42,7 +44,9 @@ class MfcrTests(unittest.TestCase):
         def boom(body):
             raise RuntimeError("no net")
 
-        self.assertFalse(check_unreliable_vat("CZ12345679", fetch=boom).found)
+        result = check_unreliable_vat("CZ12345679", fetch=boom)
+        self.assertFalse(result.found)
+        self.assertFalse(result.not_registered)     # výpadek neříká nic o plátcovství
 
 
 if __name__ == "__main__":

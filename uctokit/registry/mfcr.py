@@ -23,6 +23,9 @@ class VatResult:
     found: bool                       # DIČ nalezeno v registru plátců DPH
     unreliable: bool = False          # nespolehlivý plátce (ANO)
     accounts: list = field(default_factory=list)  # zveřejněné účty (kanonicky)
+    # Registr odpověděl, že DIČ mezi plátci NENÍ (v0.19.0). ``found=False`` samo
+    # je i výpadek sítě – tohle je jistá odpověď „neplátce“.
+    not_registered: bool = False
 
 
 def _build_request(dic_digits: str) -> str:
@@ -80,7 +83,7 @@ def _parse_response(text: str) -> VatResult:
         return VatResult(found=False)
     flag = (status_el.get("nespolehlivyPlatce") or "").upper()
     if flag == "NENALEZEN":
-        return VatResult(found=False)
+        return VatResult(found=False, not_registered=True)
 
     accounts = []
     for el in root.iter():

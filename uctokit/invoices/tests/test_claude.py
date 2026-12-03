@@ -57,7 +57,8 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(body["output_config"]["format"], {"type": "json_schema", "schema": INVOICE_SCHEMA})
 
     def test_schema_has_all_fields_and_amount_is_text(self):
-        self.assertEqual(INVOICE_SCHEMA["required"], list(FIELD_KEYS))
+        # v0.19.0: vedle polí i druh dokumentu (kinds.py).
+        self.assertEqual(INVOICE_SCHEMA["required"], [*FIELD_KEYS, "document_kind", "buyer_name", "buyer_ico"])
         self.assertFalse(INVOICE_SCHEMA["additionalProperties"])
         self.assertEqual(INVOICE_SCHEMA["properties"]["total_amount"]["anyOf"][0], {"type": "string"})
 

@@ -60,6 +60,17 @@ SYSTEM_PROMPT = (
     "data se běžně liší (u služeb bývá DUZP poslední den měsíce, za který se "
     "fakturuje). Když doklad takový řádek nemá, dej null\n"
     "- due_date: datum splatnosti ve formátu YYYY-MM-DD\n"
+    "- document_kind: co je to za dokument – řiď se hlavně NADPISEM: invoice = "
+    "faktura, daňový doklad (k úhradě i už uhrazená); deposit_invoice = zálohová "
+    "faktura, proforma, výzva k platbě (nedaňový doklad); deposit_vat_doc = daňový "
+    "doklad k přijaté platbě (záloze); credit_note = opravný daňový doklad, dobropis, "
+    "vrubopis; delivery_note = dodací list, výdejka (zboží předané bez faktury, i když "
+    "má ceny); order = objednávka nebo její potvrzení; quote = nabídka, rozpočet; "
+    "reminder = upomínka; receipt = účtenka, paragon; other = něco jiného (smlouva, "
+    "podmínky, výpis, soupis prací). Řádek „Dodací list č.“ nebo „Objednávka č.“ "
+    "v hlavičce faktury je jen odkaz – faktura je to pořád\n"
+    "- buyer_name, buyer_ico: ODBĚRATEL – komu je doklad vystavený (název a IČO "
+    "8 číslic); jen sem, nikdy do supplier_*. Když doklad odběratele neuvádí, null\n"
     "Text z PDF může mít promíchané levé a pravé sloupce. Vždy rozliš "
     "sekci Dodavatel (Sprzedawca, Verkäufer, Seller) od Odběratel/Plátce (Nabywca, "
     "Kunde, Buyer, Bill to) a neber údaje odběratele. "
@@ -81,15 +92,20 @@ SYSTEM_PROMPT = (
     "Nevymýšlej hodnoty. Vrať čistý JSON bez markdown ohraničení."
 )
 
+# Druh dokumentu (v0.19.0) – vrací se vedle polí, viz ``kinds.py``.
+INVOICE_KINDS = ("invoice", "deposit_invoice", "deposit_vat_doc", "credit_note",
+                 "delivery_note", "order", "quote", "reminder", "receipt", "other")
+INVOICE_KEYS = FIELD_KEYS + ("document_kind", "buyer_name", "buyer_ico")
+
 _USER_TEXT_TEMPLATE = (
     "Text faktury (mezi značkami):\n"
     "<<<\n{text}\n>>>\n"
-    "Vrať JSON s poli: " + ", ".join(FIELD_KEYS) + "."
+    "Vrať JSON s poli: " + ", ".join(INVOICE_KEYS) + "."
 )
 
 VISION_USER = (
     "Na obrázcích je přijatá faktura. Přečti ji a vrať JSON s poli: "
-    + ", ".join(FIELD_KEYS)
+    + ", ".join(INVOICE_KEYS)
     + ". Co nepřečteš, dej null."
 )
 
@@ -120,8 +136,10 @@ def _nullable(kind: str = "string") -> dict:
 
 INVOICE_SCHEMA = {
     "type": "object",
-    "properties": {key: _nullable() for key in FIELD_KEYS},
-    "required": list(FIELD_KEYS),
+    "properties": {**{key: _nullable() for key in FIELD_KEYS},
+                   "document_kind": {"type": "string", "enum": list(INVOICE_KINDS)},
+                   "buyer_name": _nullable(), "buyer_ico": _nullable()},
+    "required": list(INVOICE_KEYS),
     "additionalProperties": False,
 }
 
@@ -132,7 +150,7 @@ INVOICE_SCHEMA = {
 # má jiné nástrahy (celkem po zaokrouhlení, hotovost a vráceno, číslo pokladny,
 # tankovací karta, útržek z terminálu) a navíc se z ní čte DPH a způsob platby.
 
-DOCUMENT_KINDS = ("receipt", "invoice", "card_slip", "other")
+DOCUMENT_KINDS = ("receipt", "invoice", "card_slip", "delivery_note", "other")
 PAYMENT_METHODS = ("cash", "card", "fleet_card", "voucher", "transfer", "unknown")
 RECEIPT_KEYS = FIELD_KEYS + ("document_kind", "payment_method", "description", "vat_lines")
 
@@ -145,7 +163,9 @@ RECEIPT_SYSTEM = (
     "- document_kind: receipt = účtenka, paragon, zjednodušený daňový doklad; "
     "invoice = faktura k úhradě převodem (má odběratele a splatnost); "
     "card_slip = jen potvrzení z platebního terminálu (číslo karty s hvězdičkami, "
-    "TID/MID, autorizační kód, bez položek a bez DPH); other = něco jiného. "
+    "TID/MID, autorizační kód, bez položek a bez DPH); delivery_note = dodací list "
+    "nebo výdejka (zboží odebrané na fakturu, nic se na místě neplatilo); "
+    "other = něco jiného. "
     "Účtenka, která má údaje o platbě kartou natištěné dole, je pořád receipt.\n"
     "- supplier_name: právní název prodejce (firma, které patří IČO – ne název "
     "pobočky, značky ani čerpací stanice, když je uvedena i firma), bez adresy\n"

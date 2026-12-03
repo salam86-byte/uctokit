@@ -171,6 +171,11 @@ class ExtractedInvoice:
     vat_breakdown: list = field(default_factory=list)
     # Součet řádků bez DPH, když je doklad nese strojově (ISDOC). ``None`` = neznámo.
     lines_total: Decimal | None = None
+    # Druh dokladu z elektronické faktury (metadata, v0.19.0) – ISDOC
+    # ``DocumentType``, Factur-X ``TypeCode``; viz ``kinds.py``. Prázdný = neuvádí.
+    document_kind: str = ""
+    # Odběratel z elektronické faktury ``(název, IČO)`` (metadata, v0.19.0).
+    buyer: tuple = ()
 
     @property
     def fully_paid(self) -> bool:
