@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uctokit"
-version = "0.19.0"
-description = "Frameworkově neutrální jádro pro zpracování přijatých faktur, plateb (Fio) a registrů (ARES/MFČR). Čistý Python, bez závislosti na web frameworku."
+version = "0.20.0"
+description = "Frameworkově neutrální jádro pro zpracování přijatých faktur, plateb (Fio, bankovní soubory ABO/pain.001/GPC/camt.053) a registrů (ARES/MFČR). Čistý Python, bez závislosti na web frameworku."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Proprietary" }
-keywords = ["faktury", "isdoc", "spayd", "fio", "ares", "mfcr", "invoices"]
+keywords = ["faktury", "isdoc", "spayd", "fio", "abo", "gpc", "camt053", "pain001", "ares", "mfcr", "invoices"]
 
 # Jádro: to, co potřebuje primární (ne-fallback) cesta – čtení textu z PDF,
 # XLSX, render PDF→obrázek + čtení QR (bez systémových knihoven) a HTTP registry.

@@ -11,10 +11,31 @@ v libovolné aplikaci.
   text z PDF, QR Platba/Faktura (SPAYD/SID), XLSX, OCR skenů a AI/LLM extrakce.
   Heuristiky, validátory a scoring spolehlivosti.
 - **`uctokit.payments`** – Fio bankovní API: parsování výpisů a generování
-  tuzemského importu příkazů (importIB XML), IBAN ↔ tuzemský účet.
+  tuzemského importu příkazů (importIB XML), IBAN ↔ tuzemský účet; bankovní
+  soubory pro libovolnou banku: dávka ABO/KPC a XML pain.001, výpis GPC a camt.053.
 - **`uctokit.registry`** – ARES (ověření IČO), MFČR (nespolehlivý plátce DPH,
   zveřejněné bankovní účty) a VIES (platnost DIČ v EU + komu patří, tedy
   jediné ověření zahraničního dodavatele, který IČO nemá).
+
+## Bankovní soubory (v0.20.0)
+
+Dávku plateb a výpis jde s bankou vyměnit souborem i bez API. Moduly jen skládají
+a čtou soubory – nic neposílají; bez podpisu v bance peníze neodejdou.
+
+- `payments.orders` – `PaymentOrder` (účet příjemce tuzemsky nebo CZ IBAN, částka,
+  splatnost, VS/KS/SS, zpráva), kontrola s českými důvody (`order_problems`),
+  `split_account` s kontrolou mod 11 / mod 97. Vadný příkaz se odmítne, nic se
+  tiše neopraví ani nezkrátí.
+- `payments.abo.build_abo` – dávka úhrad ABO (KPC): skupina za každé datum
+  splatnosti, částky v haléřích, CR LF, Windows-1250; komitent a pevný/tajný kód
+  jen tam, kde je banka přiděluje.
+- `payments.pain001.build_pain001` – XML `pain.001.001.03`: znaky SWIFT bez
+  diakritiky, symboly na začátku zprávy `/VS/…/SS/…/KS/…`, chybějící BIC
+  a reference `NOTPROVIDED`.
+- `payments.gpc.parse_gpc` a `payments.camt053.parse_camt053` → `Statement`
+  s řádky `StatementLine` (částka se znaménkem, protiúčet, symboly, zpráva,
+  storno). camt.053 se čte podle místních jmen (verze .02 až .08); symboly se
+  hledají ve zprávě i referencích (`symbols_from_text`); XML s DTD se odmítne.
 
 ## AI: vlastní server, Claude, OpenAI (v0.15.0, v0.16.0)
 
