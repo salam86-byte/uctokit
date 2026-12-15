@@ -84,6 +84,28 @@ povinnosti** (`stated`) a jestli jde o **stavební práce** (`construction`: kó
 nebo druh prací). Je v `result.notes["reverse_charge"]`. `registry.mfcr` nově rozliší jistou
 odpověď „není plátce“ (`not_registered`) od výpadku sítě.
 
+## Sken z fotky a kontrola čitelnosti (v0.21.0)
+
+Volitelné, samo se nic nevolá a `images.prepare_photo()` se nemění. Jen Pillow z jádra.
+
+```python
+from uctokit.invoices import images, scan
+
+result = scan.make_scan(content, with_quality=True)
+copy = result.content or images.prepare_photo(content)   # bez jistých okrajů celá fotka
+result.reason            # "", "no_edges", "cut_off", "text_outside", "no_text", "unreadable"
+result.quality.problem   # "", "too_far", "blurry", "bad_light"
+```
+
+- **Sken:** najde okraje papíru, ořízne, srovná do obdélníku, vyrovná stín a kontrast. Jen
+  geometrie a světlo – nic se nedokresluje ani nedoostřuje, barvy razítek zůstávají.
+- **Radši neoříznuto než uříznutá částka:** nejisté okraje, papír přes okraj fotky, text vedle
+  papíru nebo hrana stínu místo hrany papíru → sken nevznikne. Bílý papír na bílém stole ve stínu
+  proto často zůstane celý.
+- **Kontrola** hlásí jen jasně špatné fotky. Prahy jsou pohromadě na začátku `scan.py`; nastavené
+  jsou na vyrobených obrázcích, na skutečných fotkách je potřeba je ověřit.
+- Fotka 12 Mpx trvá na běžném počítači 1–2 s (sken i kontrola) a potřebuje asi 180 MB paměti.
+
 ## Víc fotek jednoho dokladu (v0.18.0)
 
 `extract(doklad, config, more_pages=[…])`: dlouhá účtenka vyfocená na víc snímků se čte
