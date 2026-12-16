@@ -12,7 +12,8 @@ v libovolné aplikaci.
   Heuristiky, validátory a scoring spolehlivosti.
 - **`uctokit.payments`** – Fio bankovní API: parsování výpisů a generování
   tuzemského importu příkazů (importIB XML), IBAN ↔ tuzemský účet; bankovní
-  soubory pro libovolnou banku: dávka ABO/KPC a XML pain.001, výpis GPC a camt.053.
+  soubory pro libovolnou banku: dávka ABO/KPC a XML pain.001, výpis GPC, camt.053
+  a CSV z Fio banky.
 - **`uctokit.registry`** – ARES (ověření IČO), MFČR (nespolehlivý plátce DPH,
   zveřejněné bankovní účty) a VIES (platnost DIČ v EU + komu patří, tedy
   jediné ověření zahraničního dodavatele, který IČO nemá).
@@ -36,6 +37,8 @@ a čtou soubory – nic neposílají; bez podpisu v bance peníze neodejdou.
   s řádky `StatementLine` (částka se znaménkem, protiúčet, symboly, zpráva,
   storno). camt.053 se čte podle místních jmen (verze .02 až .08); symboly se
   hledají ve zprávě i referencích (`symbols_from_text`); XML s DTD se odmítne.
+- `payments.fio_csv.parse_fio_csv` (v0.22.0) → `Statement` z CSV výpisu Fio banky (z API
+  i z internetového bankovnictví; sloupce podle názvů v hlavičce).
 
 ## AI: vlastní server, Claude, OpenAI (v0.15.0, v0.16.0)
 
