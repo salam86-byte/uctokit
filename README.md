@@ -32,7 +32,7 @@ a čtou soubory – nic neposílají; bez podpisu v bance peníze neodejdou.
   jen tam, kde je banka přiděluje.
 - `payments.pain001.build_pain001` – XML `pain.001.001.03`: znaky SWIFT bez
   diakritiky, symboly na začátku zprávy `/VS/…/SS/…/KS/…`, chybějící BIC
-  a reference `NOTPROVIDED`.
+  a reference `NOTPROVIDED`. `batch_booking=False` (v0.22.0) = každá platba zaúčtovaná zvlášť.
 - `payments.gpc.parse_gpc` a `payments.camt053.parse_camt053` → `Statement`
   s řádky `StatementLine` (částka se znaménkem, protiúčet, symboly, zpráva,
   storno). camt.053 se čte podle místních jmen (verze .02 až .08); symboly se

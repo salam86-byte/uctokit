@@ -70,11 +70,13 @@ def _agent(bic: str) -> str:
 
 def build_pain001(orders: list[PaymentOrder], *, payer_account: str, payer_name: str,
                   message_id: str, created: datetime, payer_bic: str = "",
-                  currency: str = "CZK") -> str:
+                  currency: str = "CZK", batch_booking: bool = True) -> str:
     """Sestaví XML dávky (UTF-8). Vadný příkaz → ``ValueError`` se všemi důvody.
 
     ``message_id`` musí být v rámci banky jedinečné (max. 35 znaků) – použijte
     třeba číslo dávky s datem. ``payer_account`` je účet, ze kterého se platí.
+    ``batch_booking=False`` žádá banku, ať každou platbu zaúčtuje zvlášť – jen tak jdou
+    pohyby na výpisu spárovat s jednotlivými příkazy.
     """
     check_orders(orders)
     payer = split_account(payer_account)
@@ -110,7 +112,7 @@ def build_pain001(orders: list[PaymentOrder], *, payer_account: str, payer_name:
             "<PmtInf>",
             f"<PmtInfId>{escape(swift_id(f'{msg_id}-{index}'))}</PmtInfId>",
             "<PmtMtd>TRF</PmtMtd>",
-            "<BtchBookg>true</BtchBookg>",
+            f"<BtchBookg>{'true' if batch_booking else 'false'}</BtchBookg>",
             f"<NbOfTxs>{len(group)}</NbOfTxs>",
             f"<CtrlSum>{_amount(sum(halere))}</CtrlSum>",
             f"<ReqdExctnDt>{_iso_date(due)}</ReqdExctnDt>",

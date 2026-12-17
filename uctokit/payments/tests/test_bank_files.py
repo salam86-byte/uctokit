@@ -149,6 +149,11 @@ class Pain001Tests(unittest.TestCase):
         self.assertEqual(tx.find(self.ns("Cdtr/Nm")).text, "Vymyslene stavebniny s.r.o.")
         self.assertEqual(tx.find(self.ns("RmtInf/Ustrd")).text, "/SS/77/KS/308 Zaloha c. 3")
 
+    def test_batch_booking(self):
+        path = self.ns("CstmrCdtTrfInitn/PmtInf/BtchBookg")
+        self.assertEqual(ET.fromstring(self.build([order()])).find(path).text, "true")
+        self.assertEqual(ET.fromstring(self.build([order()], batch_booking=False)).find(path).text, "false")
+
     def test_remittance_puts_symbols_first(self):
         self.assertEqual(remittance(order(ks="308", ss="5", message="")), "/VS/20260001/SS/5/KS/308")
         self.assertEqual(remittance(order(vs="", message="Díky!")), "Diky")
