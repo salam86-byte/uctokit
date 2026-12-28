@@ -1,5 +1,6 @@
 """Testy IMAP fetcheru – přes fake spojení, žádná síť."""
 
+import time
 import unittest
 from email.message import EmailMessage
 
@@ -285,3 +286,96 @@ class MessageReportTests(unittest.TestCase):
         raw = _make_email("d@x.cz", "Faktura", "faktura.pdf", b"%PDF")
         result = fetch_invoice_attachments(_config(), open_connection=lambda c: FakeIMAP([(b"1", raw)]))
         self.assertEqual([a.filename for a in result], ["faktura.pdf"])
+
+
+def _raw(*headers: bytes, body: bytes = b"ahoj") -> bytes:
+    return b"\r\n".join([*headers, b"Content-Type: text/plain", b"", body, b""])
+
+
+def _messages(raws, **kw):
+    fake = FakeIMAP([(str(n).encode(), raw) for n, raw in enumerate(raws, start=1)])
+    return fetch_invoice_messages(_config(**kw), open_connection=lambda c: fake), fake
+
+
+class BrokenMessageTests(unittest.TestCase):
+    """Poškozená zpráva se ohlásí a příjem pokračuje dalšími."""
+
+    GOOD = _make_email("Dodavatel <d@x.cz>", "Faktura 1", "faktura.pdf", b"%PDF-data")
+
+    def test_non_ascii_headers_do_not_stop_reading(self):
+        broken = _raw(b"From: \xe9\xff <a@b.cz>", b"Subject: \xe9\xff", b"Message-ID: <\xe9\xff@x>",
+                      b"Date: \xff")
+        (first, second), _ = _messages([broken, self.GOOD])
+        self.assertEqual(first.sender, "a@b.cz")
+        self.assertEqual(first.error, "")
+        for value in (first.message_id, first.subject, first.date):
+            self.assertIsInstance(value, str)
+            value.encode("utf-8")
+        self.assertTrue(first.message_id)
+        self.assertEqual(len(second.attachments), 1)
+
+    def test_null_and_invalid_characters_are_removed(self):
+        raw = _raw(b"From: d@x.cz", b"Subject: =?utf-8?B?QQBC?=", b"Message-ID: <1@x>", body=b"a\x00b")
+        other = _raw(b"From: d@x.cz", b"Subject: =?utf-7?Q?+2AA-?=", b"Message-ID: <2@x>")
+        (first, second), _ = _messages([raw, other])
+        self.assertEqual((first.subject, first.body_text), ("AB", "ab"))
+        second.subject.encode("utf-8")
+
+    def test_unreadable_message_is_reported_with_error(self):
+        broken = b"\r\n".join([
+            b"From: d@x.cz", b"Subject: Faktura", b"Message-ID: <3@x>", b"MIME-Version: 1.0",
+            b"Content-Type: application/pdf",
+            b"Content-Disposition: attachment; filename*=undefined''f%FF.pdf", b"", b"data", b""])
+        (first, second), fake = _messages([broken, self.GOOD])
+        self.assertIn("Error", first.error)
+        self.assertEqual(first.attachments, ())
+        self.assertEqual(len(second.attachments), 1)
+        self.assertNotIn(b"1", fake.seen)          # nezpracovaná se neoznačí jako přečtená
+
+    def test_connection_failure_is_not_hidden(self):
+        class Broken(FakeIMAP):
+            def fetch(self, uid, spec):
+                raise OSError("spojení spadlo")
+
+        with self.assertRaises(OSError):
+            fetch_invoice_messages(_config(), open_connection=lambda c: Broken([(b"1", self.GOOD)]))
+
+
+class HtmlBodyTests(unittest.TestCase):
+    def _body(self, html: str) -> str:
+        msg = EmailMessage()
+        msg["From"], msg["Subject"], msg["Message-ID"] = "d@x.cz", "F", "<1@x>"
+        msg.set_content(html, subtype="html")
+        (message,), _ = _messages([msg.as_bytes()])
+        return message.body_text
+
+    def test_tags_scripts_and_styles_are_dropped(self):
+        text = self._body("<style>p{color:red}</style><p>VS <b>123</b><br/>dik</p>"
+                          "<SCRIPT>x()</SCRIPT><script>y()</script>konec")
+        self.assertEqual([part.strip() for part in text.split("\n") if part.strip()], ["VS 123", "dik konec"])
+
+    def test_broken_html_is_read_in_linear_time(self):
+        started = time.monotonic()
+        for html in ("<script" * 60_000, "<" * 400_000, "<style>" * 60_000 + "</script>"):
+            self._body(html)
+        self.assertLess(time.monotonic() - started, 5)
+
+
+class SenderVerificationTests(unittest.TestCase):
+    def _failed(self, *results: bytes) -> bool:
+        headers = [b"Authentication-Results: " + r for r in results]
+        (message,), _ = _messages([_raw(b"From: d@x.cz", b"Subject: F", b"Message-ID: <1@x>", *headers)])
+        return message.auth_failed
+
+    def test_result_from_mail_server(self):
+        self.assertTrue(self._failed(b"mx.klub.cz; spf=pass; dkim=none; dmarc=fail (p=reject) header.from=x.cz"))
+        self.assertTrue(self._failed(b"mx.klub.cz; spf=fail smtp.mailfrom=x.cz; dkim=none"))
+        self.assertFalse(self._failed())
+        self.assertFalse(self._failed(b"mx.klub.cz; spf=pass; dkim=pass; dmarc=pass"))
+        self.assertFalse(self._failed(b"mx.klub.cz; spf=fail; dkim=pass"))              # přeposlaná zpráva
+        self.assertFalse(self._failed(b"mx.klub.cz; spf=softfail; dkim=none; dmarc=none"))
+        self.assertFalse(self._failed(b"mx.klub.cz; spf=pass (dmarc=fail je jen v poznamce)"))
+
+    def test_only_the_newest_result_counts(self):
+        self.assertTrue(self._failed(b"mx.klub.cz; dmarc=fail", b"mx.zly.cz; dmarc=pass"))
+        self.assertFalse(self._failed(b"mx.klub.cz; dmarc=pass", b"mx.zly.cz; dmarc=fail"))

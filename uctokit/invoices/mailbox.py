@@ -6,17 +6,23 @@ kvůli testům bez sítě.
 
 Bezpečnost: obsah e-mailu je nedůvěryhodný. Bereme jen přílohy s povolenou
 příponou (PDF/ISDOC/XML) do velikostního limitu a volitelně jen od povolených
-odesílatelů. Parsování ISDOC (XML) dělá jádro – pro ostrý provoz zvaž defusedxml.
+odesílatelů. Zpráva, kterou nejde rozebrat, nezastaví ostatní – vrátí se s textem
+v ``error``. Adresa odesílatele se dá podvrhnout; když to poštovní server poznal
+(hlavička ``Authentication-Results``), je na zprávě ``auth_failed``. Parsování
+ISDOC (XML) dělá jádro – pro ostrý provoz zvaž defusedxml.
 """
 
 from __future__ import annotations
 
 import email
 import imaplib
+import logging
 import re
 from dataclasses import dataclass, field
 from email.header import decode_header, make_header
 from email.utils import parseaddr
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_EXTENSIONS = (
     ".pdf", ".isdoc", ".xml", ".xlsx",
@@ -82,15 +88,61 @@ class FetchedMessage:
     attachments: tuple[FetchedAttachment, ...] = ()
     skipped: tuple[SkippedAttachment, ...] = ()
     sender_blocked: bool = False
+    # Poštovní server u zprávy zapsal, že odesílatel neprošel ověřením (DMARC,
+    # případně SPF bez platného DKIM). Co s tím, rozhoduje konzument.
+    auth_failed: bool = False
+    # Zprávu se nepodařilo rozebrat (poškozená hlavička, neznámé kódování…).
+    error: str = ""
 
 
-def _decode(value: str) -> str:
+def _clean(value) -> str:
+    """Prostý text: bez nulového znaku a bez neplatných znaků, které nejdou uložit."""
+    text = str(value or "").replace("\x00", "")
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _decode(value) -> str:
+    # Hlavička s bajty mimo ASCII přijde jako objekt Header, ne jako str.
     if not value:
         return ""
     try:
-        return str(make_header(decode_header(value)))
+        return _clean(make_header(decode_header(value)))
     except Exception:
-        return value
+        return _clean(value)
+
+
+def _auth_failed(message) -> bool:
+    """Neprošel odesílatel ověřením? Čte jen první (nejnovější) ``Authentication-Results``:
+    tu přidal poslední server na cestě, starší mohl napsat kdokoli."""
+    header = message.get("Authentication-Results")
+    if not header:
+        return False
+    text = re.sub(r"\([^()]*\)", " ", str(header)).lower()
+    results: dict[str, set] = {}
+    for method, verdict in re.findall(r"\b(dmarc|spf|dkim)\s*=\s*([a-z]+)", text):
+        results.setdefault(method, set()).add(verdict)
+    if "dmarc" in results and results["dmarc"] != {"none"}:
+        return "fail" in results["dmarc"]
+    return "fail" in results.get("spf", ()) and "pass" not in results.get("dkim", ())
+
+
+def _drop_scripts(html: str) -> str:
+    """HTML bez ``<script>`` a ``<style>`` – jedním průchodem, i když je text rozbitý
+    (regulární výraz přes celý blok roste u neuzavřených značek s druhou mocninou)."""
+    kept: list[str] = []
+    position = 0
+    unclosed: set[str] = set()
+    for start in re.finditer(r"(?i)<(script|style)", html):
+        tag = start.group(1).lower()
+        if start.start() < position or tag in unclosed:
+            continue
+        end = re.compile(rf"(?i)</{tag}>").search(html, start.end())
+        if end is None:
+            unclosed.add(tag)
+            continue
+        kept += [html[position:start.start()], " "]
+        position = end.end()
+    return "".join(kept) + html[position:]
 
 
 def _extract_body_text(message, *, max_chars: int = 20000) -> str:
@@ -115,13 +167,13 @@ def _extract_body_text(message, *, max_chars: int = 20000) -> str:
             text = payload.decode(charset, errors="replace")
         except (LookupError, ValueError):
             text = payload.decode("utf-8", errors="replace")
-        (plain if ctype == "text/plain" else html).append(text)
+        (plain if ctype == "text/plain" else html).append(_clean(text))
 
     out = "\n".join(t.strip() for t in plain if t.strip())
     if not out and html:
-        stripped = re.sub(r"(?is)<(script|style).*?</\1>", " ", "\n".join(html))
+        stripped = _drop_scripts("\n".join(html))
         stripped = re.sub(r"(?i)<br\s*/?>", "\n", stripped)
-        stripped = re.sub(r"<[^>]+>", " ", stripped)
+        stripped = re.sub(r"<[^<>]+>", " ", stripped)
         import html as _html
         out = re.sub(r"[ \t]+", " ", _html.unescape(stripped)).strip()
     return out[:max_chars]
@@ -148,6 +200,54 @@ def _open_imap(config: MailboxConfig):
     conn.login(config.username, config.password)
     conn.select(config.folder)
     return conn
+
+
+def _parse_message(raw: bytes, uid: str, allowed_ext: tuple, allowed_senders: tuple,
+                   max_bytes: int) -> FetchedMessage:
+    """Surová zpráva → záznam s přijatými i nepřijatými přílohami."""
+    message = email.message_from_bytes(raw)
+    sender = _clean(parseaddr(str(message.get("From", "") or ""))[1]).lower()
+    subject = _decode(message.get("Subject", ""))
+    date = _decode(message.get("Date", ""))
+    message_id = _clean(message.get("Message-ID", "")).strip()
+    auth_failed = _auth_failed(message)
+
+    if allowed_senders and sender not in allowed_senders:
+        return FetchedMessage(
+            uid=uid, sender=sender, subject=subject, date=date,
+            message_id=message_id, sender_blocked=True, auth_failed=auth_failed)
+
+    body_text = _extract_body_text(message)
+    taken: list[FetchedAttachment] = []
+    skipped: list[SkippedAttachment] = []
+
+    for part in message.walk():
+        # Dekódovat MIME hlavičku MUSÍME PŘED kontrolou přípony. Jméno
+        # s diakritikou přijde jako "=?UTF-8?Q?Faktura_vydan=C3=A1…=2Epdf?="
+        # a to na ".pdf" nekončí — česká faktura by se tiše zahodila.
+        filename = _decode(part.get_filename() or "")
+        if not filename:
+            continue
+        payload = part.get_payload(decode=True) or b""
+        if not filename.lower().endswith(allowed_ext):
+            skipped.append(SkippedAttachment(filename, "extension", len(payload)))
+            continue
+        if not payload:
+            skipped.append(SkippedAttachment(filename, "empty", 0))
+            continue
+        if len(payload) > max_bytes:
+            skipped.append(SkippedAttachment(filename, "too_big", len(payload)))
+            continue
+        taken.append(FetchedAttachment(
+            filename=filename, content=payload, sender=sender,
+            subject=subject, message_uid=uid, body_text=body_text,
+        ))
+
+    return FetchedMessage(
+        uid=uid, sender=sender, subject=subject, date=date,
+        message_id=message_id, body_text=body_text,
+        attachments=tuple(taken), skipped=tuple(skipped), auth_failed=auth_failed,
+    )
 
 
 def fetch_invoice_messages(config: MailboxConfig, *, open_connection=None) -> list[FetchedMessage]:
@@ -181,50 +281,15 @@ def fetch_invoice_messages(config: MailboxConfig, *, open_connection=None) -> li
                 # I nečitelná zpráva musí být vidět, ať se neztratí beze stopy.
                 messages.append(FetchedMessage(uid=uid_str, subject="(zprávu se nepodařilo načíst)"))
                 continue
-            message = email.message_from_bytes(raw)
-            sender = parseaddr(message.get("From", ""))[1].lower()
-            subject = _decode(message.get("Subject", ""))
-            date = _decode(message.get("Date", ""))
-            message_id = (message.get("Message-ID", "") or "").strip()
-
-            if allowed_senders and sender not in allowed_senders:
+            try:
+                parsed = _parse_message(raw, uid_str, allowed_ext, allowed_senders, config.max_bytes)
+            except Exception as error:  # noqa: BLE001 – jedna vadná zpráva nesmí zastavit ostatní
+                logger.warning("Zprávu %s ze schránky nejde rozebrat.", uid_str, exc_info=True)
                 messages.append(FetchedMessage(
-                    uid=uid_str, sender=sender, subject=subject, date=date,
-                    message_id=message_id, sender_blocked=True))
-                _mark_seen(conn, uid, config)
+                    uid=uid_str, subject="(zprávu se nepodařilo rozebrat)",
+                    error=_clean(f"{type(error).__name__}: {error}")[:500]))
                 continue
-
-            body_text = _extract_body_text(message)
-            taken: list[FetchedAttachment] = []
-            skipped: list[SkippedAttachment] = []
-
-            for part in message.walk():
-                # Dekódovat MIME hlavičku MUSÍME PŘED kontrolou přípony. Jméno
-                # s diakritikou přijde jako "=?UTF-8?Q?Faktura_vydan=C3=A1…=2Epdf?="
-                # a to na ".pdf" nekončí — česká faktura by se tiše zahodila.
-                filename = _decode(part.get_filename() or "")
-                if not filename:
-                    continue
-                payload = part.get_payload(decode=True) or b""
-                if not filename.lower().endswith(allowed_ext):
-                    skipped.append(SkippedAttachment(filename, "extension", len(payload)))
-                    continue
-                if not payload:
-                    skipped.append(SkippedAttachment(filename, "empty", 0))
-                    continue
-                if len(payload) > config.max_bytes:
-                    skipped.append(SkippedAttachment(filename, "too_big", len(payload)))
-                    continue
-                taken.append(FetchedAttachment(
-                    filename=filename, content=payload, sender=sender,
-                    subject=subject, message_uid=uid_str, body_text=body_text,
-                ))
-
-            messages.append(FetchedMessage(
-                uid=uid_str, sender=sender, subject=subject, date=date,
-                message_id=message_id, body_text=body_text,
-                attachments=tuple(taken), skipped=tuple(skipped),
-            ))
+            messages.append(parsed)
             _mark_seen(conn, uid, config)
     finally:
         for close in (getattr(conn, "close", None), getattr(conn, "logout", None)):
