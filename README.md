@@ -40,6 +40,16 @@ a čtou soubory – nic neposílají; bez podpisu v bance peníze neodejdou.
 - `payments.fio_csv.parse_fio_csv` (v0.22.0) → `Statement` z CSV výpisu Fio banky (z API
   i z internetového bankovnictví; sloupce podle názvů v hlavičce).
 
+## Odolnost vůči vadným vstupům (v0.22.1)
+
+- `invoices.mailbox.fetch_invoice_messages`: zpráva, kterou nejde rozebrat, čtení schránky
+  nezastaví. Vrátí se s textem v poli `error` a čte se dál. Nové pole `auth_failed` říká, že
+  poštovní server u zprávy zapsal neúspěšné ověření odesílatele (hlavička
+  `Authentication-Results`); co s tím, rozhoduje konzument.
+- Vykreslení stránky PDF a otevření obrázku mají strop velikosti (`pdf_text.capped_scale`,
+  `images.open_image`); běžné formáty A4 a A3 se nemění.
+- Hledání částek a čísla dokladu v dlouhém textu běží v lineárním čase, výsledky jsou stejné.
+
 ## AI: vlastní server, Claude, OpenAI (v0.15.0, v0.16.0)
 
 `LLMEndpoint(api=…)`:
