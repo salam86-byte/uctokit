@@ -48,7 +48,9 @@ _SEPARATE_ACCOUNT_RE = re.compile(
     r"[^\n]*(?:identifikace\s+banky|kód\s+banky)\D{0,30}(\d{4})",
     re.IGNORECASE,
 )
-_AMOUNT_RE = re.compile(r"(\d[\d  ]*[.,]\d{2})")
+# Celá řada číslic a mezer naráz, haléře až za ní a nepovinně: text se tak projde jednou.
+# S povinnými haléři by se dlouhá řada bez nich zkoušela znovu od každé číslice.
+_AMOUNT_RE = re.compile(r"(\d[\d ]*)([.,]\d{2})?")
 _AMOUNT_TOKEN = r"((?:\d{1,3}(?:[ .]\d{3})+|\d+)(?:[.,]\d{2})?)"
 _AMOUNT_KEYED_RE = re.compile(
     r"(?:celkem\s+k\s+úhrad\w*|k\s+úhrad\w*|celkem)\D{0,30}" + _AMOUNT_TOKEN,
@@ -105,11 +107,11 @@ _INVOICE_NUMBER_RE = re.compile(
     re.IGNORECASE,
 )
 _LEADING_INVOICE_NUMBER_RE = re.compile(
-    r"^\s*faktura\s+(?:č(?:íslo|\.)?\s*)?([A-Z0-9][A-Z0-9./_-]{0,59})\s*$",
+    r"^[^\S\n]*faktura\s+(?:č(?:íslo|\.)?\s*)?([A-Z0-9][A-Z0-9./_-]{0,59})\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _XLSX_HEADER_SUPPLIER_RE = re.compile(
-    r"^\s*([^\t\n]{2,200})\t+FAKTURA(?:\t|$)", re.IGNORECASE | re.MULTILINE,
+    r"^[^\S\n]*([^\t\n]{2,200})\t+FAKTURA(?:\t|$)", re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -148,6 +150,11 @@ _ADVANCE_PAID_RE = re.compile(
     r"|odpočet\s+záloh\w*|záloh\w*\s+(?:zaplacen|uhrazen)\w*", re.IGNORECASE)
 _PAYABLE_RE = re.compile(
     r"k\s+úhradě|zbývá\s+(?:k\s+)?(?:uhradit|úhradě|zaplatit)", re.IGNORECASE)
+
+
+def _amounts(text: str) -> list[str]:
+    """Všechna čísla s haléři v textu, v pořadí, jak stojí."""
+    return [whole + cents for whole, cents in _AMOUNT_RE.findall(text) if cents]
 
 
 def _line_amounts(rx, text: str) -> set:
@@ -267,7 +274,7 @@ def extract_from_text(text: str, source: str = SOURCE_HEURISTIC, *,
     if keyed is not None:
         inv.total_amount = _field(V.normalize_amount(keyed), raw=keyed)
     else:
-        amounts = [V.normalize_amount(m) for m in _AMOUNT_RE.findall(text)]
+        amounts = [V.normalize_amount(m) for m in _amounts(text)]
         amounts = [a for a in amounts if a is not None]
         if amounts:
             biggest = max(amounts)

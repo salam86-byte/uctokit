@@ -24,6 +24,14 @@ PHOTO_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".tif", ".
 PHOTO_MAX_SIDE = 2000
 PHOTO_JPEG_QUALITY = 85
 
+# Strop obrázku v bodech: fotky telefonů (48–50 Mpx) projdou celé. Větší JPEG se načte rovnou
+# zmenšený, ostatní formáty zmenšit při čtení nejde – mají proto strop (A3 na 600 dpi projde).
+MAX_IMAGE_PIXELS = 52_000_000
+MAX_LOADED_PIXELS = 80_000_000
+MAX_JPEG_PIXELS = 170_000_000
+
+_ORIENTATION = 0x0112              # EXIF značka otočení
+
 _heif_registered = False
 
 
@@ -59,18 +67,45 @@ def to_rgb(image):
     return image
 
 
+def open_image(content: bytes):
+    """Načtený obrázek nejvýš o :data:`MAX_IMAGE_PIXELS`. Vyhazuje, když otevřít nejde.
+
+    Rozměry se kontrolují z hlavičky, dřív než se obrázek rozbalí: pár kilobajtů PNG
+    může mít stovky megapixelů.
+    """
+    from PIL import Image, JpegImagePlugin
+
+    register_heif()
+    image = Image.open(io.BytesIO(content or b""))
+    pixels = image.width * image.height
+    # Progresivní JPEG drží při čtení celý snímek, zmenšené načtení mu paměť neušetří.
+    shrinks = isinstance(image, JpegImagePlugin.JpegImageFile) and not image.info.get("progressive")
+    if pixels > (MAX_JPEG_PIXELS if shrinks else MAX_LOADED_PIXELS):
+        raise ValueError(f"obrázek je moc velký ({image.width} × {image.height} bodů)")
+    if pixels > MAX_IMAGE_PIXELS and shrinks:
+        image.draft(None, (image.width // 2, image.height // 2))
+    image.load()
+    if pixels > MAX_IMAGE_PIXELS and not shrinks:
+        orientation = image.getexif().get(_ORIENTATION)      # až po načtení: TIFF se tam otáčí sám
+        if image.mode == "P":
+            image = to_rgb(image)
+        elif image.mode == "1":
+            image = image.convert("L")
+        image = image.reduce(2)
+        if orientation:
+            image.getexif()[_ORIENTATION] = orientation
+    return image
+
+
 def open_upright(content: bytes):
     """Obrázek otevřený a narovnaný podle EXIF, nebo ``None``.
 
     Nikdy nevyhazuje: rozbitý nebo podvržený soubor je běžný provozní stav.
     """
-    from PIL import Image, ImageOps
+    from PIL import ImageOps
 
-    register_heif()
     try:
-        image = Image.open(io.BytesIO(content or b""))
-        image.load()
-        return ImageOps.exif_transpose(image)
+        return ImageOps.exif_transpose(open_image(content))
     except Exception as exc:  # DecompressionBombError, poškozený soubor…
         logger.warning("Obrázek dokladu nejde otevřít: %s: %s", type(exc).__name__, exc)
         return None

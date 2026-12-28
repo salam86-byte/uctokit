@@ -256,7 +256,7 @@ _DOC_WORDS = re.compile(
     r"odb[ěe]ratel|polo[žz]k\w*|mno[žz]\w*|sazba|[úu]hrad\w*|[úu][čc]tenka|"
     r"hotov\w*|platb\w*|invoice|total|date|amount|vat|due)\b",
     re.IGNORECASE)
-_NUMBER_SHAPES = re.compile(r"\d+[.,]\d{2}\b|\b\d{1,2}\.\s?\d{1,2}\.\s?\d{2,4}\b")
+_NUMBER_SHAPES = re.compile(r"(?<!\d)\d+[.,]\d{2}\b|\b\d{1,2}\.\s?\d{1,2}\.\s?\d{2,4}\b")
 
 
 def plausibility(text: str) -> int:

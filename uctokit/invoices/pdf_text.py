@@ -7,6 +7,20 @@ renderu. Importují se líně, aby jádro šlo použít i bez nich.
 from __future__ import annotations
 
 import io
+import math
+import re
+
+# Strop vykresleného obrázku. Rozměr stránky si určuje autor PDF – bez stropu by stránka
+# velká jako plakát zabrala gigabajty paměti. A4 a A3 se pod strop vejdou celé.
+MAX_PAGE_PIXELS = 25_000_000
+MAX_TOTAL_PIXELS = 100_000_000     # všechny stránky jednoho vykreslení dohromady
+
+
+def capped_scale(width: float, height: float, scale: float, *, pages: int = 1) -> float:
+    """Měřítko vykreslení, zmenšené tak, aby se stránka (v bodech) vešla pod strop."""
+    limit = min(MAX_PAGE_PIXELS, MAX_TOTAL_PIXELS / max(pages, 1))
+    pixels = width * height * scale * scale
+    return scale if pixels <= limit else scale * math.sqrt(limit / pixels)
 
 
 def extract_text(content: bytes) -> str:
@@ -59,6 +73,7 @@ def render_pages(content: bytes, pages: list[int], *, dpi: int = 200,
                  grayscale: bool = False) -> list:
     """Vybrané stránky PDF jako PIL obrázky. Prázdné = render nejde.
 
+    Nadměrná stránka se vykreslí v menším rozlišení (:func:`capped_scale`).
     Primárně pypdfium2 (pip wheel, bez systémových knihoven), záložně
     pdf2image (poppler).
     """
@@ -71,7 +86,9 @@ def render_pages(content: bytes, pages: list[int], *, dpi: int = 200,
             out = []
             for index in pages:
                 if 0 <= index < total:
-                    bitmap = doc[index].render(scale=dpi / 72, grayscale=grayscale)
+                    page = doc[index]
+                    scale = capped_scale(*page.get_size(), dpi / 72, pages=len(pages))
+                    bitmap = page.render(scale=scale, grayscale=grayscale)
                     out.append(bitmap.to_pil())
             return out
         finally:
@@ -85,11 +102,24 @@ def render_pages(content: bytes, pages: list[int], *, dpi: int = 200,
     out = []
     for index in pages:
         try:
-            out.extend(convert_from_bytes(content, dpi=dpi, first_page=index + 1,
+            page_dpi = _poppler_dpi(content, index, dpi, pages=len(pages))
+            out.extend(convert_from_bytes(content, dpi=page_dpi, first_page=index + 1,
                                           last_page=index + 1, grayscale=grayscale))
         except Exception:
             return []
     return out
+
+
+def _poppler_dpi(content: bytes, index: int, dpi: int, *, pages: int) -> int:
+    """Rozlišení pro poppler se stejným stropem – rozměr stránky řekne pdfinfo."""
+    from pdf2image import pdfinfo_from_bytes
+
+    info = pdfinfo_from_bytes(content, first_page=index + 1, last_page=index + 1)
+    size = next((str(v) for k, v in info.items() if re.fullmatch(r"Page\s+(?:\d+\s+)?size", k)), "")
+    m = re.match(r"([\d.]+)\s*x\s*([\d.]+)", size)
+    if m is None:
+        raise ValueError("rozměr stránky nejde zjistit")
+    return max(1, int(capped_scale(float(m[1]), float(m[2]), dpi / 72, pages=pages) * 72))
 
 
 def render_page_images(content: bytes, *, max_pages: int = 3, dpi: int = 200,

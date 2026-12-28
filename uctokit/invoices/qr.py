@@ -15,7 +15,6 @@ Oba deskriptory mohou být i spojené v jednom kódu; parsujeme sjednocení klí
 
 from __future__ import annotations
 
-import io
 import re
 from datetime import date
 from urllib.parse import unquote
@@ -238,15 +237,18 @@ def _document_images(document: SourceDocument) -> list:
         return _render_pdf(content)
     if document.looks_like_image:
         try:
-            from PIL import Image
+            from .images import open_image
 
-            return [Image.open(io.BytesIO(content)).convert("RGB")]
+            image = open_image(content)
+            return [image if image.mode == "RGB" else image.convert("RGB")]
         except Exception:
             return []
     return []
 
 
 def _render_pdf(content: bytes) -> list:
+    from .pdf_text import capped_scale
+
     try:
         import pypdfium2 as pdfium
     except Exception:
@@ -256,7 +258,8 @@ def _render_pdf(content: bytes) -> list:
     try:
         pdf = pdfium.PdfDocument(content)
         for i in range(min(len(pdf), _MAX_PAGES)):
-            bitmap = pdf[i].render(scale=_RENDER_SCALE)
+            page = pdf[i]
+            bitmap = page.render(scale=capped_scale(*page.get_size(), _RENDER_SCALE))
             images.append(bitmap.to_pil().convert("RGB"))
     except Exception:
         return []
