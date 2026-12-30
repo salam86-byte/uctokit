@@ -40,6 +40,17 @@ a čtou soubory – nic neposílají; bez podpisu v bance peníze neodejdou.
 - `payments.fio_csv.parse_fio_csv` (v0.22.0) → `Statement` z CSV výpisu Fio banky (z API
   i z internetového bankovnictví; sloupce podle názvů v hlavičce).
 
+## Přesnější částka, číslo dokladu a účet (v0.22.2)
+
+- Částka: čte se i zápis `12,345.67` a rekapitulace s řádkem bez daně (0 %, přenesená daň).
+  Částku od modelu nahradí heuristika jen při skutečném rozporu s rekapitulací, ne když si
+  kontrola není jistá. Za „K úhradě“ stačí celé koruny bez haléřů.
+- Číslo dokladu: když ho model vynechá, vezme se z „… Faktura FV26000123“ na konci řádku;
+  dodací list a výkaz mají přednostně číslo z nadpisu.
+- Účet: tuzemské číslo, které model opsal špatně (vynechaná nebo jiná číslice), nahradí účet
+  z IBANu na dokladu nebo podobné číslo z textu, vždy s varováním `supplier_account: přečteno …`.
+  Platný účet, který na dokladu stojí, zůstává.
+
 ## Odolnost vůči vadným vstupům (v0.22.1)
 
 - `invoices.mailbox.fetch_invoice_messages`: zpráva, kterou nejde rozebrat, čtení schránky
