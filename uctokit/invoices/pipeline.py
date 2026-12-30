@@ -19,6 +19,7 @@ v0.13.0 (logika převzatá z HUBu, viz ``vision.py`` a ``guards.py``):
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Callable
@@ -38,7 +39,7 @@ from . import reverse_charge as _reverse_charge
 from . import vision as _vision
 from . import xlsx_text as _xlsx
 from .guards import OwnIdentity
-from .heuristics import extract_from_text, looks_like_cash_receipt, prepaid_total
+from .heuristics import cz_accounts, extract_from_text, looks_like_cash_receipt, prepaid_total
 from .isdoc import parse_isdoc
 from .memory import SupplierLookup, find_known, reconcile_with_known
 from .llm.base import LLMConfig, LLMInvoiceExtractor, build_provider
@@ -742,6 +743,9 @@ def _values_agree(name: str, a, b) -> bool:
         return isinstance(a, Decimal) and isinstance(b, Decimal) and a == b
     if name in ("issue_date", "taxable_date", "due_date"):
         return a == b
+    if name == "supplier_account":
+        # „000019-0001111119/0800“ a „19-1111119/0800“ je týž účet.
+        return _guards.account_key(a) == _guards.account_key(b)
     return str(a).strip().upper() == str(b).strip().upper()
 
 
@@ -751,6 +755,62 @@ _FIELD_VALIDATORS = {
     "supplier_ico": _V.valid_ico,
     "supplier_iban": _V.valid_iban,
 }
+
+_CZ_ACCOUNT = re.compile(r"(?:\d{1,6}-)?\d{1,10}/\d{4}")
+
+
+def _one_digit_off(a: str, b: str) -> bool:
+    """Liší se dvě čísla účtu u téže banky jednou vynechanou nebo jinou číslicí?"""
+    (a, bank_a), (b, bank_b) = a.split("/"), b.split("/")
+    if bank_a != bank_b:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    short, long = sorted((a, b), key=len)
+    return len(long) - len(short) == 1 and any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+def _reconcile_account(inv: ExtractedInvoice, heur: Field, text: str) -> list[str]:
+    """Opraví číslo účtu, které model opsal špatně. Vrací varování.
+
+    Model občas vynechá číslici („200143/0800“ místo „2000143/0800“) a špatný
+    účet = platba cizímu. Číslo, které může existovat (kontrolní číslice) a na
+    dokladu stojí, zůstává – i když je na něm účtů víc, vybral model. Jinak ho
+    nahradí v tomhle pořadí:
+
+    1. účet z platného IBANu, který na dokladu stojí,
+    2. účet z textu lišící se jedinou číslicí,
+    3. jediný účet, který na dokladu je (jen když číslo od modelu neexistuje).
+
+    Rozhoduje se jen mezi tuzemskými čísly; cizí tvar účtu se ověřit neumí.
+    """
+    current = str(inv.supplier_account.value or "")
+    if not _CZ_ACCOUNT.fullmatch(current) or not text:
+        return []
+    key, valid = _guards.account_key(current), _V.valid_cz_account(current)
+    printed = {_guards.account_key(a): a for a in cz_accounts(text)}
+    if heur.is_present and _V.valid_cz_account(str(heur.value)):
+        printed.setdefault(_guards.account_key(heur.value), str(heur.value))
+    if valid and (key in printed or _vision.value_in_text(current, text)):
+        return []
+
+    iban = str(inv.supplier_iban.value or "") if inv.supplier_iban.is_present else ""
+    from_iban = _guards.account_key(iban) if iban.startswith("CZ") and _V.valid_iban(iban) else ""
+    if from_iban and not (_V.valid_cz_account(from_iban)
+                          and (from_iban in printed or _vision.value_in_text(iban, text))):
+        from_iban = ""
+    near = [k for k in printed if _one_digit_off(k, key)]
+    if from_iban and from_iban != key and (not valid or _one_digit_off(from_iban, key)):
+        chosen, why = from_iban, "odpovídá IBANu na dokladu"
+    elif len(near) == 1:
+        chosen, why = near[0], "stojí na dokladu"
+    elif not valid and len(printed) == 1:
+        chosen, why = next(iter(printed)), "je na dokladu jediné"
+    else:
+        return []
+    value = printed.get(chosen, chosen)
+    inv.supplier_account = Field(value, 0.5, heur.source or SOURCE_HEURISTIC, value)
+    return [f"supplier_account: přečteno '{current}', použito '{value}' – {why}. Zkontrolujte."]
 
 
 def _merge(llm_inv: ExtractedInvoice | None, heur: ExtractedInvoice, text: str = ""):
@@ -802,8 +862,11 @@ def _merge(llm_inv: ExtractedInvoice | None, heur: ExtractedInvoice, text: str =
                 if name == "total_amount" and text:
                     from .totals import check_total
 
+                    # Jen při rozporu: „nevím“ znamená, že částka od modelu na
+                    # dokladu stojí a je vyšší než přečtená rekapitulace. Ta pak
+                    # bývá neúplná (řádek bez daně, další sazba), ne částka špatná.
                     if (check_total(text, hf.value)[0] == "ok"
-                            and check_total(text, lf.value)[0] != "ok"):
+                            and check_total(text, lf.value)[0] == "rozpor"):
                         setattr(result, name, Field(hf.value, max(0.5, hf.confidence),
                                                     hf.source, hf.raw))
                         warnings.append(
@@ -839,6 +902,10 @@ def _merge(llm_inv: ExtractedInvoice | None, heur: ExtractedInvoice, text: str =
             chosen = Field()
         setattr(result, name, chosen)
 
+    # Účet až nakonec: rozhoduje i IBAN, a ten musí být už vybraný.
+    account_warnings = _reconcile_account(result, heur.supplier_account, text)
+    if account_warnings:
+        warnings = [w for w in warnings if not w.startswith("supplier_account:")] + account_warnings
     return result, warnings
 
 

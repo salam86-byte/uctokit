@@ -298,5 +298,40 @@ class OtherTests(unittest.TestCase):
         self.assertTrue(valid_iban(DE_IBAN))
 
 
+class NumberAtTheEndOfLineTests(unittest.TestCase):
+    """Číslo faktury bez slova „číslo“, za adresou ze sousedního sloupce."""
+
+    def number(self, text):
+        return heuristics.extract_from_text(text).invoice_number.value
+
+    def test_number_behind_address(self):
+        self.assertEqual(self.number("Vzorová 1\n10000 Vzorov CZ Faktura PL26111222333\nRazem 100,00"),
+                         "PL26111222333")
+
+    def test_reference_to_another_document_is_not_the_number(self):
+        for text in ("Vzorov Faktura 14.03.2026", "Vzorov Faktura 2026-03-14", "Daňový doklad list 1/10",
+                     "Odpočet: Zálohová faktura 2026000111", "Opravný doklad k faktuře 2026000111",
+                     "Původní faktura 2026000111", "Celkem za faktura 12"):
+            self.assertIsNone(self.number(text), text)
+
+    def test_labelled_number_wins(self):
+        self.assertEqual(self.number("Vzorov Faktura 2026000111\nČíslo faktury: 2026000222"), "2026000222")
+
+    def test_delivery_note_has_its_number_in_the_title(self):
+        text = "DODACÍ LIST DL2026111\nFaktura č.: FV2026222\nVzorová 1"
+        self.assertEqual(self.number(text), "DL2026111")
+        self.assertEqual(self.number("MONTÁŽNÍ VÝKAZ Číslo: 202611\nVzorová 1"), "202611")
+
+    def test_delivery_note_mentioned_on_an_invoice_is_not_the_number(self):
+        self.assertEqual(self.number("Faktura č. 2026000222\nDodací list č. 2026000111"), "2026000222")
+
+    def test_number_is_filled_in_when_the_model_skips_it(self):
+        text = "Dostawca Sp. z o.o.\nVzorová 1\n10000 Vzorov CZ Faktura PL26111222333\nRazem 100,00 PLN"
+        extractor = LLMInvoiceExtractor(FakeProvider({"invoice_number": None, "supplier_name": "Dostawca"}))
+        inv = _from_text(text, extractor, ExtractionConfig(), heur_source="heuristic",
+                         method_with_llm="pdf-text+llm", method_plain="pdf-text").invoice
+        self.assertEqual(inv.invoice_number.value, "PL26111222333")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -82,8 +82,8 @@ class PrepaidPipelineTests(unittest.TestCase):
         "issue_date": "2026-10-06",
     }
 
-    def _run(self, payload):
-        with mock.patch("uctokit.invoices.pdf_text.extract_text", return_value=SERVICE_TEXT):
+    def _run(self, payload, text=SERVICE_TEXT):
+        with mock.patch("uctokit.invoices.pdf_text.extract_text", return_value=text):
             return extract(SourceDocument(b"%PDF-fake", "doklad.pdf"),
                            llm=fake_extractor(payload))
 
@@ -115,7 +115,10 @@ class PrepaidPipelineTests(unittest.TestCase):
                          overall_from_confidences(full))
 
     def test_other_nonzero_amount_is_left_alone(self):
-        r = self._run({**self.PAYLOAD, "total_amount": "999.00"})
+        # Bez rozpisu základ + DPH: s ním by částku, která na dokladu není,
+        # opravila už rekapitulace (čte i zápis „1,815.00“).
+        text = SERVICE_TEXT.replace("Cena bez DPH 1,500.00\nDPH 315.00\n", "")
+        r = self._run({**self.PAYLOAD, "total_amount": "999.00"}, text)
         self.assertEqual(r.invoice.total_amount.value, Decimal("999.00"))
         self.assertIsNone(r.invoice.amount_due)
         self.assertFalse(r.invoice.fully_paid)

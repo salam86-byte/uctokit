@@ -110,6 +110,18 @@ _LEADING_INVOICE_NUMBER_RE = re.compile(
     r"^[^\S\n]*faktura\s+(?:č(?:íslo|\.)?\s*)?([A-Z0-9][A-Z0-9./_-]{0,59})\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
+# Dodací list, montážní výkaz a spol.: vlastní číslo stojí v nadpisu. Dál na dokladu
+# bývá i „Faktura č.“, to je ale číslo faktury, ke které papír patří.
+_DELIVERY_TITLE_NUMBER_RE = re.compile(
+    r"\b(?:list|v[ýy]kaz|v[ýy]dejka|protokol)[ \t]+(?:(?:číslo|č\.)[ \t]*:?[ \t]*)?"
+    r"([A-Z]{0,4}\d{4,}[A-Z0-9./_-]{0,20})[ \t]*$", re.IGNORECASE)
+# „Faktura FV26000123“ na konci řádku, za adresou nebo názvem ze sousedního
+# sloupce. Bez slova „číslo“, proto jen dlouhé číslo a ne odkaz na jiný doklad
+# („Zálohová faktura 2026000111“, „k faktuře“). Až když jiný popisek nic nedal.
+_TRAILING_INVOICE_NUMBER_RE = re.compile(
+    r"^(?P<before>.*?)\bfaktura[ \t]+(?!\d{1,4}[./-]\d{1,2}[./-])([A-Z]{0,4}\d[A-Z0-9./_-]{5,30})[ \t]*$",
+    re.IGNORECASE | re.MULTILINE)
+_OTHER_INVOICE_RE = re.compile(r"z[áa]loh|proform|p[ůu]vodn|opravovan|uhrazen", re.IGNORECASE)
 _XLSX_HEADER_SUPPLIER_RE = re.compile(
     r"^[^\S\n]*([^\t\n]{2,200})\t+FAKTURA(?:\t|$)", re.IGNORECASE | re.MULTILINE,
 )
@@ -257,10 +269,17 @@ def extract_from_text(text: str, source: str = SOURCE_HEURISTIC, *,
 
     # Číslo dokladu obsahuje číslici — „Faktura" nad „Číslo faktury: …" by
     # jinak dalo slovo „faktury".
-    number = next((m for rx in (_LEADING_INVOICE_NUMBER_RE, _INVOICE_NUMBER_RE)
-                   for m in rx.finditer(text) if re.search(r"\d", m.group(1))), None)
+    title = next((line for line in text.split("\n") if line.strip()), "")
+    number = _DELIVERY_TITLE_NUMBER_RE.search(title) or next(
+        (m for rx in (_LEADING_INVOICE_NUMBER_RE, _INVOICE_NUMBER_RE)
+         for m in rx.finditer(text) if re.search(r"\d", m.group(1))), None)
     if number:
         inv.invoice_number = _field(number.group(1).strip(), raw=number.group(0))
+    else:
+        trailing = next((m for m in _TRAILING_INVOICE_NUMBER_RE.finditer(text)
+                         if not _OTHER_INVOICE_RE.search(m["before"])), None)
+        if trailing:
+            inv.invoice_number = _field(trailing.group(2).strip(), raw=trailing.group(0).strip())
 
     supplier = _XLSX_HEADER_SUPPLIER_RE.search(text)
     if supplier:
@@ -303,6 +322,12 @@ def extract_from_text(text: str, source: str = SOURCE_HEURISTIC, *,
             if f.is_present:
                 f.source = source
     return inv
+
+
+def cz_accounts(text: str) -> list[str]:
+    """Tuzemská čísla účtu v textu, která můžou existovat (kontrolní číslice)."""
+    return [V.normalize_account(m.group(0)) for m in _ACCOUNT_RE.finditer(text or "")
+            if V.valid_cz_account(m.group(0))]
 
 
 def _supplier_dic_match(text: str, ico_match):
@@ -474,7 +499,24 @@ _TOTAL_LABELS = (
     r"celkem(?:\s+kč)?",
 )
 _TOTAL_VALUE_RE = re.compile(
-    r"(?<![\d,.])((?:\d{1,3}(?:[ \u00a0.]\d{3})+|\d+)[.,]\d{2})(?![\d])")
+    r"(?<![\d,.])(\d{1,3}(?:,\d{3})+\.\d{2}|(?:\d{1,3}(?:[ \u00a0\u202f.]\d{3})+|\d+)[.,]\d{2})(?!\d)")
+# Celek bez haléřů („K úhradě celkem:\t750\tKč“, „Celkem: 1 250,- Kč“) jen když
+# je číslo to jediné, co za popiskem do konce řádku stojí. Záhlaví sloupce, počet
+# kusů, „k úhradě do 14 dnů“ ani pokuta uprostřed věty tak neprojdou.
+_CURRENCY = r"(?:Kč|CZK|EUR|€)"
+_WHOLE_TOTAL_RE = re.compile(
+    rf"(?: ?(?:celkem|částka))? ?:? ?(?P<before>{_CURRENCY})? ?(?P<value>\d{{1,3}}(?:[ .]\d{{3}})+|\d+)"
+    rf" ?(?:, ?[-–—]{{1,2}})? ?(?P<after>{_CURRENCY})? ?\.?", re.IGNORECASE)
+_WHOLE_TOTAL_MAX = 60
+
+
+def _whole_total(rest: str, *, need_currency: bool) -> str:
+    """Celé koruny za popiskem celku, nebo ``""`` (i pro nulu)."""
+    rest = " ".join(rest.split())        # tabulátory a prázdné buňky mezi popiskem a číslem
+    m = _WHOLE_TOTAL_RE.fullmatch(rest) if len(rest) <= _WHOLE_TOTAL_MAX else None
+    if not m or (need_currency and not (m["before"] or m["after"])):
+        return ""
+    return re.sub(r"\D", "", m["value"]).lstrip("0")
 
 
 def _total_lines(text: str, total) -> list[str]:
@@ -485,18 +527,22 @@ def _total_lines(text: str, total) -> list[str]:
 
 
 def _keyed_total(text: str) -> str | None:
-    for label in _TOTAL_LABELS:
+    for rank, label in enumerate(_TOTAL_LABELS):
         rx = re.compile(label, re.IGNORECASE)
-        found = None
+        found = whole = None
         for line in text.split("\n"):
             m = rx.search(line)
             if not m:
                 continue
-            values = _TOTAL_VALUE_RE.findall(line[m.end():])
+            rest = line[m.end():]
+            values = _TOTAL_VALUE_RE.findall(rest)
             if values:
                 found = values[-1]
-        if found is not None:
-            return found
+                continue
+            # Za „k úhradě“ stačí samotné číslo, u obecnějšího popisku musí mít měnu.
+            whole = _whole_total(rest, need_currency=rank > 0) or whole
+        if found is not None or whole is not None:
+            return found or whole
     return None
 
 

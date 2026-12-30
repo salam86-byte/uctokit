@@ -27,13 +27,20 @@ EU_VAT_RATES = frozenset(Decimal(r) for r in (
     "12", "11", "10", "9.5", "9", "8", "7", "6", "5.5", "5", "4.8", "4", "3", "2.1"))
 _PERCENT = re.compile(r"(?<![\d.,])(\d{1,2}(?:[.,]\d)?)\s*%")
 
-_AMOUNT = re.compile(r"(?<![\d.,])-?(?:\d{1,3}(?:[   .]\d{3})+|\d+)[.,]\d{2}(?![\d])")
+# Tisíce dělí mezera, tečka, nebo (před desetinnou tečkou) čárka: „12,345.67“.
+_AMOUNT = re.compile(
+    r"(?<![\d.,])-?(?:\d{1,3}(?:,\d{3})+\.\d{2}|(?:\d{1,3}(?:[ \u00a0\u202f.]\d{3})+|\d+)[.,]\d{2})(?!\d)")
 _CENT = Decimal("0.01")
 
 
 def amounts_in_text(text: str) -> set[Decimal]:
-    """Všechny částky s haléři („1 234,50", „1.234,50", „1234.50")."""
-    out = set()
+    """Všechny částky s haléři („1 234,50", „1.234,50", „1,234.50", „1234.50")."""
+    return set(_amounts(text)) - {Decimal("0.00")}
+
+
+def _amounts(text: str) -> list[Decimal]:
+    """Částky s haléři v pořadí, jak stojí, bez znaménka a včetně nul."""
+    out = []
     for token in _AMOUNT.findall(text or ""):
         token = re.sub(r"[   ]", "", token)
         if token.count(".") + token.count(",") > 1:
@@ -44,9 +51,40 @@ def amounts_in_text(text: str) -> set[Decimal]:
             value = abs(Decimal(token))
         except Exception:
             continue
-        if value > 0:
-            out.add(value.quantize(_CENT))
+        out.append(value.quantize(_CENT))
     return out
+
+
+def _stands_in(total: Decimal, text: str, amounts: set) -> bool:
+    """Stojí částka v textu? Celé koruny i bez haléřů („K úhradě 20 121 Kč“)."""
+    if total in amounts:
+        return True
+    if total != total.to_integral_value():
+        return False
+    grouped = f"{int(total):,}".replace(",", r"[ \u00a0\u202f.,]?")
+    return re.search(rf"(?<![\d.,]){grouped}(?![\d]|[.,]\d)", text or "") is not None
+
+
+# Řádek bez daně (0 %, přenesená daňová povinnost, osvobozeno): základ, nulová
+# daň a tentýž základ jako „celkem“, nebo aspoň sazba „0 %“ před částkou.
+_ZERO_RATE = re.compile(r"(?<![\d.,])0(?:[.,]0+)?\s*%")
+# Víc řádků bez daně než tolik se nezkouší. Stačí ty nejvyšší: řádek rekapitulace
+# je součet položek, takže je aspoň tak vysoký jako kterákoli z nich.
+_MAX_ZERO_BASES = 5
+
+
+def _zero_rate_bases(text: str) -> list[Decimal]:
+    """Základy, ze kterých se na dokladu daň nepočítá, od nejvyššího."""
+    found = set()
+    for line in (text or "").split("\n"):
+        values = _amounts(line)
+        for i, value in enumerate(values):
+            if value and values[i + 1:i + 3] == [Decimal("0.00"), value]:
+                found.add(value)
+        rate = _ZERO_RATE.search(line)
+        if rate:
+            found.update(v for v in _amounts(line[rate.end():])[:1] if v)
+    return sorted(found, reverse=True)[:_MAX_ZERO_BASES]
 
 
 def _vat(base: Decimal, rate: Decimal) -> Decimal:
@@ -86,14 +124,26 @@ def _breakdowns(text: str) -> dict[Decimal, list[tuple]]:
         total = pair[1] + pair[2]
         if total in amounts:
             out.setdefault(total, [pair])
-    # Dvě sazby: součet obou řádků rekapitulace.
+    # K tomu nejvýš jeden řádek bez daně: teprve s ním dá součet celkovou částku
+    # dokladu. Sám o sobě se nebere, nemá se čím ověřit.
+    zero = _zero_rate_bases(text) if pairs else []
+
+    def with_zero_rate(rows):
+        for base in zero:
+            total = sum(b + v for _, b, v in rows) + base
+            if total in amounts:
+                out.setdefault(total, sorted(rows, reverse=True) + [(Decimal(0), base, Decimal("0.00"))])
+
     for i, (r1, b1, v1) in enumerate(pairs):
+        with_zero_rate([(r1, b1, v1)])
         for r2, b2, v2 in pairs[i + 1:]:
             if r1 == r2:
                 continue
-            total = b1 + v1 + b2 + v2
+            rows = [(r1, b1, v1), (r2, b2, v2)]
+            total = b1 + v1 + b2 + v2      # dvě sazby: součet obou řádků rekapitulace
             if total in amounts:
-                out.setdefault(total, sorted([(r1, b1, v1), (r2, b2, v2)], reverse=True))
+                out.setdefault(total, sorted(rows, reverse=True))
+            with_zero_rate(rows)
     return out
 
 
@@ -147,7 +197,7 @@ def check_total(text: str, total) -> tuple[str, Decimal | None]:
     # položka, řádek jedné sazby, záhlaví, číslo vedle), nebo částka v textu
     # vůbec není. Menší součty bývají řádky položek s DPH u dokladu bez
     # rekapitulace — tam mlčet, ne poplašit.
-    if top > total or total not in amounts_in_text(text):
+    if top > total or not _stands_in(total, text, amounts_in_text(text)):
         return "rozpor", top
     return "nevim", None
 

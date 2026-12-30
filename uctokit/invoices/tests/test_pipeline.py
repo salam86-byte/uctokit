@@ -181,6 +181,96 @@ class MergeValidatorTests(unittest.TestCase):
         self.assertTrue(any("zkontrolujte" in w for w in warnings))
 
 
+class ModelTotalTests(unittest.TestCase):
+    """Správná částka od modelu se nesmí přepsat neúplnou rekapitulací."""
+
+    def read(self, text, total):
+        from uctokit.invoices import pipeline
+
+        return pipeline._from_text(
+            text, fake_extractor({"total_amount": total, "currency": "CZK"}), ExtractionConfig(),
+            heur_source="heuristic", method_with_llm="pdf-text+llm", method_plain="pdf-text").invoice
+
+    def test_reverse_charge_next_to_standard_rate(self):
+        from uctokit.invoices.tests.test_totals import PRENESENA_DAN
+
+        for text in (PRENESENA_DAN, PRENESENA_DAN.replace("20,", "20 ").replace(".", ",")):
+            self.assertEqual(self.read(text, "20121.00").total_amount.value, Decimal("20121.00"))
+
+    def test_incomplete_recap_does_not_override_amount_from_the_document(self):
+        # Druhá sazba v rekapitulaci chybí: 121 „sedí“, ale celek dokladu to není.
+        text = ("Rekapitulace\n21 % 100,00 21,00 121,00\nPoplatky mimo DPH 879,00\n"
+                "Uhraďte prosím 1 000,00 Kč")
+        self.assertEqual(self.read(text, "1000.00").total_amount.value, Decimal("1000.00"))
+
+    def test_amount_that_is_not_on_the_document_still_loses(self):
+        text = "21 % 100,00 21,00 121,00\nCelkem 121,00 Kč"
+        self.assertEqual(self.read(text, "210.00").total_amount.value, Decimal("121.00"))
+
+
+class AccountTests(unittest.TestCase):
+    """Neshoda v čísle účtu: kontrolní číslice, pak IBAN dokladu."""
+
+    IBAN = "CZ7708000000000002000143"            # = 2000143/0800, vymyšlený
+    SPACED = "CZ77 0800 0000 0000 0200 0143"
+
+    def read(self, text, account, iban=None):
+        from uctokit.invoices import pipeline
+
+        return pipeline._from_text(
+            text, fake_extractor({"supplier_account": account, "supplier_iban": iban}), ExtractionConfig(),
+            heur_source="heuristic", method_with_llm="pdf-text+llm", method_plain="pdf-text")
+
+    def test_dropped_digit_loses_to_the_number_in_text(self):
+        res = self.read(f"Číslo účtu: 2000143/0800\nIBAN: {self.SPACED}", "200143/0800", self.IBAN)
+        self.assertEqual(res.invoice.supplier_account.value, "2000143/0800")
+        # O změně účtu se člověk vždycky dozví, a jen jednou.
+        self.assertEqual(sum("supplier_account" in w for w in res.warnings), 1)
+
+    def test_check_digit_decides_without_iban(self):
+        res = self.read("Účet 2000143/0800", "200143/0800")
+        self.assertEqual(res.invoice.supplier_account.value, "2000143/0800")
+
+    def test_the_similar_number_is_taken_not_the_first_one(self):
+        # První účet v textu patří někomu jinému; model vynechal číslici ve druhém.
+        res = self.read("Účet odběratele 1000010/0100\nÚčet dodavatele 2000143/0800", "200143/0800")
+        self.assertEqual(res.invoice.supplier_account.value, "2000143/0800")
+
+    def test_unclear_number_is_not_replaced(self):
+        res = self.read("Účty 1000010/0100 a 2000151/2010", "200143/0800")
+        self.assertEqual(res.invoice.supplier_account.value, "200143/0800")
+        self.assertTrue(any("supplier_account" in w for w in res.warnings))
+
+    def test_model_chooses_from_more_accounts_on_the_document(self):
+        text = f"EUR účet 2000143/0800 IBAN {self.SPACED}\nCZK účet 2000151/0800"
+        for iban in (None, self.IBAN):
+            res = self.read(text, "2000151/0800", iban)
+            self.assertEqual(res.invoice.supplier_account.value, "2000151/0800")
+
+    def test_existing_number_in_another_layout_is_kept(self):
+        # Kontrolní číslice sedí, jen je na dokladu zapsané jinak.
+        for text in ("Účet 2000143/ 0800", "Číslo účtu 2000143, kód banky 0800, jiný účet 1000010/0100"):
+            self.assertEqual(self.read(text, "2000143/0800").invoice.supplier_account.value, "2000143/0800")
+
+    def test_number_is_taken_from_the_printed_iban(self):
+        # Účet je v textu rozdělený, takže ho text nepřečte; IBAN na dokladu stojí.
+        res = self.read(f"Účet 2000143 kód 0800\nIBAN: {self.SPACED}", "200143/0800", self.IBAN)
+        self.assertEqual(res.invoice.supplier_account.value, "2000143/0800")
+
+    def test_iban_that_is_not_on_the_document_decides_nothing(self):
+        res = self.read("Účet 2000143 kód 0800", "200143/0800", self.IBAN)
+        self.assertEqual(res.invoice.supplier_account.value, "200143/0800")
+
+    def test_same_account_written_with_leading_zeros_agrees(self):
+        res = self.read("Účet 000000-0002000143/0800", "2000143/0800")
+        self.assertEqual(res.invoice.supplier_account.value, "2000143/0800")
+        self.assertFalse(any("supplier_account" in w for w in res.warnings))
+
+    def test_foreign_account_format_is_left_alone(self):
+        res = self.read("Konto 12 3456 7890, účet odběratele 2000143/0800", "12 3456 7890")
+        self.assertEqual(res.invoice.supplier_account.value, "1234567890")
+
+
 if __name__ == "__main__":
     unittest.main()
 
